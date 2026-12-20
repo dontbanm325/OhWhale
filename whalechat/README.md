@@ -850,3 +850,5 @@ submodule/whalelife/    WhaleLife 0.1.27 基础源（含原生 DeepSeek 账号�
 许可：WhaleLife 为 AGPL-3.0-only（含附加条款）；QQ 官方机器人插件为 AGPL-3.0-only（YlovexLN，含附加条款）；
 自主性插件、极简对话插件、深度思考、虎鲸主题、
 网上冲浪/B 站、搜索引擎、分段式表达与 DeepSeek 账号相关代码见各目录的 LICENSE/README 与文件头。
+哦鲸鲸自有代码（`whalechat/` 下的 Android 壳、注入层、自有插件、构建脚本与文档）采用 AGPL-3.0-only，
+见仓库根目录 `LICENSE` 与 `NOTICE.md`。

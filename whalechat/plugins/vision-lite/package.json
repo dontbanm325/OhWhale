@@ -2,6 +2,7 @@
   "name": "whalelife-plugin-vision-lite",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "description": "轻量图片视觉：仅静态图片的内存暂存与多模态查看，不支持视频或音频",
   "engines": {

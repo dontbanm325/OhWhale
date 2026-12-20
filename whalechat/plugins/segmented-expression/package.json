@@ -2,6 +2,7 @@
   "name": "whalechat-plugin-segmented-expression",
   "version": "0.1.0",
   "private": true,
+  "license": "AGPL-3.0-only",
   "type": "module",
   "description": "分段式表达插件（WhaleLife / WhaleChat）：在回复中用 [[OW_SEG]] 分条，由 App 渲染成多条气泡",
   "engines": {

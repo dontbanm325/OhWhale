@@ -128,6 +128,13 @@ git push origin v11.58.0
 见 `whalechat/README.md` 的「测试」章节：`submodule/whalelife` 下 183 个 `tests/*.test.ts`、
 `whalechat/tests/*.mjs`、JVM 的 `AppArchivePluginUpdateTest`，以及真实 bundle 的 `tests/whalelife-e2e.mjs`。
 
+## 许可
+
+本仓库自有代码采用 **AGPL-3.0-only**，许可证全文见 [`LICENSE`](LICENSE)。
+上游 submodule 各自保留原许可（WhaleLife 及各官方/社区插件为 AGPL-3.0-only + `LICENSE-ADDITIONAL` 附加条款，
+`dsh-whalelife-memory` 为 MIT），对上游的本地修改同样按 AGPL-3.0-only 授权；完整的来源、署名与第三方说明见
+[`NOTICE.md`](NOTICE.md)。
+
 ## 安全提示
 
 - `whalechat/signing/whalechat.keystore` 及其口令曾随源码包公开；本仓库已将该 keystore 排除在 git 之外，
