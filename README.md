@@ -94,6 +94,35 @@ ANDROID_HOME=... BUILD_TOOLS_VERSION=29.0.3 bash build-pc.sh
 
 `rootfs.tar.gz` 可用 `python whalechat/tools/build-runtime.py` 重建（需联网下载固定 SHA-256 的 Ubuntu / Node 包，缓存在 `build-cache/`）。
 
+## 自动构建（GitHub Actions）
+
+[`.github/workflows/build-apk-on-tag.yml`](.github/workflows/build-apk-on-tag.yml)：**推送 `v*` 版本 tag 时自动构建 APK**，
+并把 APK 与 `SHA256SUMS.txt` 上传为工作流产物、附加到同名 GitHub Release；也支持手动 `workflow_dispatch`。
+
+```bash
+# 在要发布的提交上打 tag 并推送即可触发
+git tag -a v11.58.0 -m "Oh Whale v11.58.0"
+git push origin v11.58.0
+```
+
+流水线步骤：检出 + 递归拉取 submodule → `bash patches/apply.sh` → `npm ci --omit=dev`
+（whalelife / search-engine / surf / bilibili）→ `build-runtime.py --skip-native` 生成 rootfs（native-libs 已随仓库跟踪）
+→ `build-app-bundle.py` 组装 app bundle → 安装 Android SDK platform 29 与 build-tools 29.0.3 → `build-pc.sh` 编译签名 →
+上传 artifact / 发布 Release。
+
+**签名密钥（可选 secrets，Settings → Secrets and variables → Actions）**：
+
+| Secret | 说明 |
+|---|---|
+| `SIGNING_KEYSTORE_BASE64` | `whalechat/signing/whalechat.keystore` 的 base64：`base64 -w0 whalechat/signing/whalechat.keystore` |
+| `KEYSTORE_PASSWORD` | keystore 口令（本地默认 `whalechat123`） |
+| `KEY_ALIAS` | key 别名（默认 `whalechat`） |
+| `KEY_PASSWORD` | key 口令（未设置时同 `KEYSTORE_PASSWORD`） |
+
+未配置这些 secrets 时，`build-pc.sh` 会自动生成一个临时 keystore，构建仍成功、APK 可安装，但**签名每次都会变**，
+不能用于覆盖升级；正式发布请配置 secrets（并建议换用新密钥）。`build-pc.sh` 现在支持通过
+`KEYSTORE_FILE` / `KEYSTORE_PASSWORD` / `KEY_ALIAS` / `KEY_PASSWORD` 环境变量覆盖默认签名参数。
+
 ## 测试
 
 见 `whalechat/README.md` 的「测试」章节：`submodule/whalelife` 下 183 个 `tests/*.test.ts`、

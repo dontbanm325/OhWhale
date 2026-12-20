@@ -55,24 +55,28 @@ echo "== pack and align =="
 node tools/pack.mjs build/base.apk build/dex/classes.dex build/unsigned-aligned.apk
 
 echo "== sign =="
-mkdir -p signing
-if [ ! -f signing/whalechat.keystore ]; then
+KEYSTORE_FILE="${KEYSTORE_FILE:-signing/whalechat.keystore}"
+KEY_ALIAS="${KEY_ALIAS:-whalechat}"
+KEYSTORE_PASSWORD="${KEYSTORE_PASSWORD:-whalechat123}"
+KEY_PASSWORD="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+mkdir -p signing "$(dirname "$KEYSTORE_FILE")"
+if [ ! -f "$KEYSTORE_FILE" ]; then
   keytool -genkeypair \
-    -keystore signing/whalechat.keystore \
-    -alias whalechat \
+    -keystore "$KEYSTORE_FILE" \
+    -alias "$KEY_ALIAS" \
     -keyalg RSA \
     -keysize 2048 \
     -validity 10000 \
-    -storepass whalechat123 \
-    -keypass whalechat123 \
+    -storepass "$KEYSTORE_PASSWORD" \
+    -keypass "$KEY_PASSWORD" \
     -dname "CN=WhaleChat, OU=Local, O=WhaleLife, C=CN" >/dev/null 2>&1
 fi
 "$APKSIGNER" sign \
   --v4-signing-enabled false \
-  --ks signing/whalechat.keystore \
-  --ks-key-alias whalechat \
-  --ks-pass pass:whalechat123 \
-  --key-pass pass:whalechat123 \
+  --ks "$KEYSTORE_FILE" \
+  --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass "pass:$KEYSTORE_PASSWORD" \
+  --key-pass "pass:$KEY_PASSWORD" \
   --out dist/OhWhale-v11.58.0.apk \
   build/unsigned-aligned.apk
 
