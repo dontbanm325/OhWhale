@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Assemble the WhaleLife application bundle that ships inside the Oh Whale APK.
 
-Source tree: _work/research/deploy-latest (WhaleLife 0.1.27 + production node_modules + autonomy).
-Extra plugins: whalechat/plugins/*.
+Base source: submodule/whalelife (upstream WhaleLife + local patches, see patches/README.md).
+Plugins: whalechat/plugins/* (own) + submodule/{autonomy,search-engine,surf,bilibili,qqbot}
+(upstream plugin submodules).
 Output: whalechat/assets/runtime/whalelife-app.zip
 The Android runtime manager extracts this ZIP to filesDir/whalelife/app and preserves
 config/, memory/, runtime/, logs/ and plugins/*/data across upgrades.
@@ -19,10 +20,12 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-BASE = ROOT / "_work" / "research" / "deploy-latest"
+BASE = ROOT / "submodule" / "whalelife"
 PLUGINS = ROOT / "whalechat" / "plugins"
+SUBMODULES = ROOT / "submodule"
+PLUGIN_DIRS = (PLUGINS, SUBMODULES)
 OUT = ROOT / "whalechat" / "assets" / "runtime" / "whalelife-app.zip"
-INFO = ROOT / "_work" / "app-bundle-info.json"
+INFO = ROOT / "whalechat" / "build" / "app-bundle-info.json"
 # Upstream plugins that are runtime sub-plugins (WhaleLife loads <id with "/"> from
 # plugins/<parent>/sub/<child>): bundle directory name -> real relative destination.
 PLUGIN_DEST = {"bilibili": "surf/sub/bilibili"}
@@ -91,7 +94,9 @@ def main() -> int:
     temp = OUT.with_suffix(".zip.tmp")
     seen: set[str] = set()
     plugin_infos = []
-    overlay_ids = plugin_ids(PLUGINS)
+    overlay_ids: set[str] = set()
+    for source_dir in PLUGIN_DIRS:
+        overlay_ids |= plugin_ids(source_dir)
     with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for dirpath, dirnames, filenames in os.walk(BASE):
             dirnames[:] = sorted(d for d in dirnames if not should_skip(Path(dirpath, d).relative_to(BASE)))
@@ -104,8 +109,11 @@ def main() -> int:
                     # Bundled overlay plugins are authoritative; never let the base copy shadow them.
                     continue
                 add_file(zf, src, rel.as_posix(), seen)
-        if PLUGINS.is_dir():
-            for plugin_dir in sorted(p for p in PLUGINS.iterdir() if p.is_dir()):
+        plugin_dirs = []
+        for source_dir in PLUGIN_DIRS:
+            if source_dir.is_dir():
+                plugin_dirs.extend(p for p in source_dir.iterdir() if p.is_dir())
+        for plugin_dir in sorted(plugin_dirs, key=lambda p: p.name):
                 manifest = plugin_dir / "plugin.yaml"
                 entry = plugin_dir / "index.ts"
                 if not manifest.is_file() or not entry.is_file():
@@ -148,6 +156,7 @@ def main() -> int:
         "entries": len(seen),
         "plugins": plugin_infos,
     }
+    INFO.parent.mkdir(parents=True, exist_ok=True)
     INFO.write_text(json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0

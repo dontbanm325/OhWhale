@@ -4,7 +4,7 @@
 //   and streams SSE only when both headers are present, like the real account route.
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { AccountService, ProxyServer, readOptions } from "../../_work/research/deploy-latest/core/deepseek-account/index.ts";
+import { AccountService, ProxyServer, readOptions } from "../../submodule/whalelife/core/deepseek-account/index.ts";
 
 const listen = (server) => new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 

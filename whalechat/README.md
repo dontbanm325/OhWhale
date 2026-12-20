@@ -84,7 +84,7 @@ B 站子插件入口、深度思考/智能搜索、长按菜单、原生 DeepSee
   「支付宝 / 微信收款码」）；点击打开全屏赞助页，返回后仍回到「我的」抽屉。
 - 赞助页含自愿赞助说明与两张收款码：支付宝（`/ui/sponsor-alipay.jpg`）、微信支付
   （`/ui/sponsor-wechat.webp`），原图保留、无外链/上传/追踪；提示可打开对应 App 扫一扫或截图后识别，
-  并提示核对收款人、自愿赞助/不提供付费功能。图片放在 `_work/research/deploy-latest/core/ui/`，
+  并提示核对收款人、自愿赞助/不提供付费功能。图片放在 `submodule/whalelife/core/ui/`，
   由本地 `/ui/` 白名单静态路由提供（增加 image/jpeg、image/webp 的 Content-Type）。
 
 ### 多段表达
@@ -532,9 +532,9 @@ B 站子插件入口、深度思考/智能搜索、长按菜单、原生 DeepSee
 
 依赖：JDK 17+、Android SDK build-tools（29.0.3，含 aapt2/d8/apksigner/zipalign）、Node.js 24、Python 3、zip。
 本机可用 `ANDROID_HOME=/root/workspace/android-sdk BUILD_TOOLS_VERSION=29.0.3`。
-源码包解压后目录为 `ohwhale-v11.58.0/whalechat/`、`ohwhale-v11.58.0/_work/research/deploy-latest/`，
-并附带 `ohwhale-v11.58.0/_work/research/dsh-whalelife-memory-1.0.0/`（DSH 插件参考源，仅用于格式兼容测试，
-不进入 APK/WhaleLife bundle）；下文的 `/root/workspace` 替换为实际解压路径即可。
+仓库整理后的布局为 `whalechat/`（Android 工程）、`submodule/`（上游 WhaleLife 基础源与上游插件 submodule，
+见 `submodule/README.md`，本地修改见 `patches/`）；上游 DSH 插件参考源在 `submodule/dsh-whalelife-memory/`
+（仅用于格式兼容测试，不进入 APK/WhaleLife bundle）。下文命令中的 `/root/workspace` 替换为仓库根目录即可。
 
 ```
 # 1) 重新组装 app bundle（WhaleLife 基础源 + whalechat/plugins overlay）
@@ -553,7 +553,7 @@ ANDROID_HOME=/root/workspace/android-sdk BUILD_TOOLS_VERSION=29.0.3 bash build-p
 # 产物：dist/哦鲸鲸-v11.58.0.apk
 ```
 
-- WhaleLife 基础源位于 `_work/research/deploy-latest`（WhaleLife 0.1.27 + 修改后的原生账号、免密码、
+- WhaleLife 基础源位于 `submodule/whalelife`（WhaleLife 0.1.27 + 修改后的原生账号、免密码、
   插件卸载与心跳修复、主题接口与新核心 hook）；`build-app-bundle.py` 会 overlay `whalechat/plugins/*`，
   并跳过各插件 `data/` 目录。
 - runtime 基线：Node `v24.24.0`，Ubuntu `24.04.3`，WhaleLife `0.1.27`，autonomy `0.6.3`。
@@ -574,7 +574,7 @@ ANDROID_HOME=/root/workspace/android-sdk BUILD_TOOLS_VERSION=29.0.3 bash build-p
 
 ```
 # 核心 hook、主题接口、记忆库导入导出、插件/账号与 UI 定向测试
-cd /root/workspace/_work/research/deploy-latest
+cd /root/workspace/submodule/whalelife
 node --test --test-concurrency=2 \
   tests/deep-thinking-web-search.test.ts \
   tests/themes.test.ts tests/memory-archive.test.ts tests/memory-archive-ui.test.ts \
@@ -622,7 +622,7 @@ java -cp /tmp/apparchive-test:android.jar AppArchivePluginUpdateTest
     本地壁纸取色、字体输入、重置/应用与 `localStorage` 恢复均通过自测；内容可滚动、无横向溢出；
   - 启动页、人格切换 1 秒动画、主题 `theme.js` CSP 外部脚本加载测试继续通过。
 - UI 定向测试（33 项）覆盖输入区开关/会话持久化/模型判定/分段渲染/扩展页类。
-- 记忆库测试使用提供的 DSH 插件 `_work/research/dsh-whalelife-memory-1.0.0` 的 `readMemoryArchive` 校验本端导出的
+- 记忆库测试使用提供的 DSH 插件 `submodule/dsh-whalelife-memory` 的 `readMemoryArchive` 校验本端导出的
   `.whalemem`；覆盖导出→完整恢复（逐字节、人格、会话、当前会话一致）、DSH 风格合并（幂等、保留人格）、
   损坏/穿越/错误回滚，以及 UI 导出/导入交互。
 - UI 定向测试还覆盖：模型页无类型标签/使用设置、使用配置无密码与人格面板、更多模型用途 `<details open>`、
@@ -842,7 +842,7 @@ whalechat/
   docs/THEME_PLUGIN.md           主题插件格式与 OhWhaleTheme 接口说明
   docs/THEME_CREATOR_GUIDE.md    给其他 DSH 的主题创作/兼容/验收说明书
   signing/whalechat.keystore     与旧版相同签名
-_work/research/deploy-latest/    WhaleLife 0.1.27 基础源（含原生 DeepSeek 账号、核心 hook、
+submodule/whalelife/    WhaleLife 0.1.27 基础源（含原生 DeepSeek 账号、核心 hook、
                                  plugins/autonomy、plugins/surf（+sub/bilibili）、
                                  plugins/search-engine、plugins/segmented-expression）
 ```

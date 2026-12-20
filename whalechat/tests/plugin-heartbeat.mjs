@@ -8,8 +8,8 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
 // The heartbeats live in the bundled WhaleLife base (tools/build-app-bundle.py pulls
-// it from _work/research/deploy-latest), so point at that checkout in the build tree.
-import { PluginProcess } from "../../_work/research/deploy-latest/core/plugin-process.ts";
+// it from submodule/whalelife), so point at that checkout in the build tree.
+import { PluginProcess } from "../../submodule/whalelife/core/plugin-process.ts";
 
 const root = await mkdtemp(join(tmpdir(), "heartbeat-test-"));
 const pluginDir = join(root, "heartbeat-test");

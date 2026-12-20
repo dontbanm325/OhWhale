@@ -27,7 +27,7 @@ apply_dir() {
   done
 }
 
-apply_dir "_work/research/deploy-latest" "$ROOT"/patches/whalelife/*.patch
-apply_dir "whalechat/plugins/surf"     "$ROOT"/patches/plugins/surf/*.patch
-apply_dir "whalechat/plugins/bilibili" "$ROOT"/patches/plugins/bilibili/*.patch
+apply_dir "submodule/whalelife" "$ROOT"/patches/whalelife/*.patch
+apply_dir "submodule/surf"     "$ROOT"/patches/plugins/surf/*.patch
+apply_dir "submodule/bilibili" "$ROOT"/patches/plugins/bilibili/*.patch
 echo "done."

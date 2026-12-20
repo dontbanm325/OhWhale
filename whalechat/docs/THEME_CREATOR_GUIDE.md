@@ -307,7 +307,7 @@ html[data-ohwhale-theme="my-theme"] body.qq-mode .composer {
    「安装本地插件」）；首次安装新插件会重启本地服务/重新加载页面；更新同一 id 会重载插件。
 3. 重新打开「主题风格」→ 找到你的主题 → 点击即应用并持久化到 `config/theme.json`。
 4. 停用/卸载插件：插件管理停止/卸载后主题自动消失；如果它当前 active，回退默认琉璃。
-5. 也可以让维护者把目录放进 `whalechat/plugins/<id>/`（或 `_work/research/deploy-latest/plugins/<id>/`）
+5. 也可以让维护者把目录放进 `whalechat/plugins/<id>/`（自有插件）或 `submodule/<id>/`（上游插件子模块）
    随 APK bundle 内置；内置前需要 `plugin.yaml` + `index.ts` 且目录名等于插件 id。
 
 ### 6.2 交付前自测清单（手机竖屏 360/390/412 + 亮/暗）

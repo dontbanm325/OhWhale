@@ -20,11 +20,11 @@ Outputs (relative to the workspace root, i.e. two levels above this script):
   (same byte length; no offsets or ELF structure change). Without this patch
   Android's linker exits PRoot with code 1 before main() runs.
 
-  _work/agents/runtime-builder/build-manifest.json
+  build-cache/agents/runtime-builder/build-manifest.json
       Machine-readable build + verification manifest.
 
-Inputs are cached in _work/runtime-build/downloads (official tarballs are
-checked against pinned SHA-256 values) and _work/runtime-build/termux-debs.
+Inputs are cached in build-cache/runtime-build/downloads (official tarballs are
+checked against pinned SHA-256 values) and build-cache/runtime-build/termux-debs.
 The script only uses the Python standard library.  It does not execute any
 ARM64 binary: this host (x86_64 Windows) cannot run the target architecture,
 so verification is static (ELF headers, dynamic GLIBC requirements, recorded
@@ -69,12 +69,12 @@ from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve()
 WORKSPACE = SCRIPT_PATH.parents[2]
-WORK_BUILD = WORKSPACE / "_work" / "runtime-build"
+WORK_BUILD = WORKSPACE / "build-cache" / "runtime-build"
 DEFAULT_DOWNLOADS = WORK_BUILD / "downloads"
 TERMUX_DIR = WORK_BUILD / "termux-debs"
 DEFAULT_ROOTFS = WORKSPACE / "whalechat" / "assets" / "runtime" / "rootfs.tar.gz"
 DEFAULT_NATIVE_DIR = WORKSPACE / "whalechat" / "native-libs" / "arm64-v8a"
-DEFAULT_MANIFEST = WORKSPACE / "_work" / "agents" / "runtime-builder" / "build-manifest.json"
+DEFAULT_MANIFEST = WORKSPACE / "build-cache" / "agents" / "runtime-builder" / "build-manifest.json"
 
 UBUNTU_FILENAME = "ubuntu-base-24.04.3-base-arm64.tar.gz"
 UBUNTU_URL = (

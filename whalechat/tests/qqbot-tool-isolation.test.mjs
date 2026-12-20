@@ -6,8 +6,8 @@ import assert from "node:assert/strict";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { boot } from "../../_work/research/deploy-latest/core/index.ts";
-import { temporaryDirectory } from "../../_work/research/deploy-latest/tests/temporary-directory.ts";
+import { boot } from "../../submodule/whalelife/core/index.ts";
+import { temporaryDirectory } from "../../submodule/whalelife/tests/temporary-directory.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const qqbotPlugin = resolve(here, "../plugins/qqbot");

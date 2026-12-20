@@ -1,6 +1,7 @@
 # 本地修改记录（patches）
 
-仓库里的上游代码以 **submodule** 形式固定在各自的官方提交上（见 `.gitmodules` 与 `git submodule status`）。
+仓库里的上游代码以 **git submodule** 形式固定在各自的官方提交上，统一放在根目录 [`submodule/`](../submodule/README.md) 下
+（见 `.gitmodules` 与 `git submodule status`）。
 哦鲸鲸对上游做的所有本地修改，都以补丁的形式记录在本目录，并由主仓库跟踪、提交。
 
 工作区里这些补丁**已经应用**到对应 submodule 的工作树上（所以 `git status` 会看到 submodule 的
@@ -11,10 +12,10 @@
 bash patches/apply.sh
 ```
 
-即可把补丁重新打上（脚本可重复执行，已应用的会跳过）。恢复干净的上游状态：
+即可把补丁重新打上（脚本可重复执行，已应用的会跳过）。恢复干净的上游状态（保留被忽略的 `node_modules/`）：
 
 ```bash
-git -C _work/research/deploy-latest reset --hard HEAD && git -C _work/research/deploy-latest clean -fd   # 保留 node_modules 时把 -fd 换成 -fdx 反而会删掉 ignored 文件，慎用
+git -C submodule/whalelife reset --hard HEAD && git -C submodule/whalelife clean -fd
 ```
 
 > 行尾提示：本机全局 `core.autocrlf=true` 会把上游源码检出为 CRLF，导致补丁无法匹配。
@@ -26,15 +27,15 @@ git -C _work/research/deploy-latest reset --hard HEAD && git -C _work/research/d
 
 | 路径 | 上游仓库 | 固定提交 | 版本 | 本地补丁 |
 |---|---|---|---|---|
-| `_work/research/deploy-latest` | https://github.com/iinukami/whalelife | `eb4095d867c08dd04c46bc4c9fef937b3ab404a9` | 0.1.27 之后（见 `DEPLOY-INFO.json`） | `whalelife/0001`–`0005` |
-| `whalechat/plugins/autonomy` | https://github.com/iinukami/whalelife-plugin-autonomy | `e9c29f4e903c58cec5e1c309db06a328e0d65f84` | v0.6.3 | 无 |
-| `whalechat/plugins/search-engine` | https://github.com/SSSSmallSlimeSmile/whalelife-plugin-search-engine | `dc54f1e001057d0cef26fcb5f87892c3941b8577` | v0.4.3 | 无（仅 CRLF→LF 对齐） |
-| `whalechat/plugins/surf` | https://github.com/iinukami/whalelife-plugin-surf | `9ef6af466025e626a8efde44152eb0a177b9f80e` | v0.1.2 + 补丁 | `plugins/surf/0001` |
-| `whalechat/plugins/bilibili` | https://github.com/iinukami/whalelife-plugin-bilibili | `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` | v0.2.11 + 补丁 | `plugins/bilibili/0001` |
-| `whalechat/plugins/qqbot` | https://github.com/YlovexLN/whalelife-plugin-qqbot | `e704fbf57e9bd29537f7affa453299382b78b3b4` | v0.0.8 | 无 |
+| `submodule/whalelife` | https://github.com/iinukami/whalelife | `eb4095d867c08dd04c46bc4c9fef937b3ab404a9` | 0.1.27 之后（见 `DEPLOY-INFO.json`） | `whalelife/0001`–`0005` |
+| `submodule/autonomy` | https://github.com/iinukami/whalelife-plugin-autonomy | `e9c29f4e903c58cec5e1c309db06a328e0d65f84` | v0.6.3 | 无 |
+| `submodule/search-engine` | https://github.com/SSSSmallSlimeSmile/whalelife-plugin-search-engine | `dc54f1e001057d0cef26fcb5f87892c3941b8577` | v0.4.3 | 无（仅 CRLF→LF 对齐） |
+| `submodule/surf` | https://github.com/iinukami/whalelife-plugin-surf | `9ef6af466025e626a8efde44152eb0a177b9f80e` | v0.1.2 + 补丁 | `plugins/surf/0001` |
+| `submodule/bilibili` | https://github.com/iinukami/whalelife-plugin-bilibili | `aa8b2a5a95ebb45689b1ad2d18dfef0693a60b8f` | v0.2.11 + 补丁 | `plugins/bilibili/0001` |
+| `submodule/qqbot` | https://github.com/YlovexLN/whalelife-plugin-qqbot | `e704fbf57e9bd29537f7affa453299382b78b3b4` | v0.0.8 | 无 |
 
-未做成 submodule 的部分：`whalechat/plugins/{minimal-chat,deep-thinking,vision-lite,segmented-expression}` 为
-本仓库自有插件，直接随主仓库跟踪；`_work/research/dsh-whalelife-memory-1.0.0` 为无公开上游地址的参考源码。
+未做成 submodule 的部分：`submodule/dsh-whalelife-memory`（无公开上游地址的 DSH 参考源码，随主仓库跟踪）；
+`whalechat/plugins/{minimal-chat,deep-thinking,vision-lite,segmented-expression}` 为哦鲸鲸自有插件，直接随主仓库跟踪。
 
 ## `patches/whalelife/`（对 WhaleLife 主干的修改）
 
@@ -50,5 +51,5 @@ git -C _work/research/deploy-latest reset --hard HEAD && git -C _work/research/d
 
 | 补丁 | 目标 | 内容概要 |
 |---|---|---|
-| `plugins/bilibili/0001-vision-lite-image-only.patch` | `whalechat/plugins/bilibili`（基于 v0.2.11） | 适配仅图片视觉服务（`vision-lite`）：可选服务回调等待 `status()`，识别 `imageOnly` / `videoSupported:false` 时不注册 `bilibili_watch`，设置页显示「视觉已连接（仅图片，暂不支持视频）」，版本升至 0.2.12 |
-| `plugins/surf/0001-bump-version-0.1.3.patch` | `whalechat/plugins/surf`（基于 v0.1.2） | `plugin.yaml` 版本号 0.1.2 → 0.1.3（与子插件 bilibili 0.2.12 配套；代码无改动） |
+| `plugins/bilibili/0001-vision-lite-image-only.patch` | `submodule/bilibili`（基于 v0.2.11） | 适配仅图片视觉服务（`vision-lite`）：可选服务回调等待 `status()`，识别 `imageOnly` / `videoSupported:false` 时不注册 `bilibili_watch`，设置页显示「视觉已连接（仅图片，暂不支持视频）」，版本升至 0.2.12 |
+| `plugins/surf/0001-bump-version-0.1.3.patch` | `submodule/surf`（基于 v0.1.2） | `plugin.yaml` 版本号 0.1.2 → 0.1.3（与子插件 bilibili 0.2.12 配套；代码无改动） |

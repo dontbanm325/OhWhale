@@ -13,10 +13,10 @@ import {
   UNSUPPORTED_MEDIA_MESSAGE,
 } from '../plugins/vision-lite/src/store.ts';
 import { createVisionViewTool } from '../plugins/vision-lite/src/tool.ts';
-import { toolContentSnapshot } from '../../_work/research/deploy-latest/core/tool-content.ts';
-import { applyWithDependencies as applyBilibili } from '../plugins/bilibili/index.ts';
-import { BiliRuntime } from '../plugins/bilibili/src/runtime.ts';
-import { settingsPage } from '../plugins/bilibili/src/page.ts';
+import { toolContentSnapshot } from '../../submodule/whalelife/core/tool-content.ts';
+import { applyWithDependencies as applyBilibili } from '../../submodule/bilibili/index.ts';
+import { BiliRuntime } from '../../submodule/bilibili/src/runtime.ts';
+import { settingsPage } from '../../submodule/bilibili/src/page.ts';
 
 const PNG_BYTES = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ/gAAAAASUVORK5CYII=', 'base64');
 const PNG_B64 = PNG_BYTES.toString('base64');

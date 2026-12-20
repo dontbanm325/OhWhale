@@ -236,7 +236,7 @@ test('host plugin registers tool, command and facts prompt and exposes authentic
   }
 });
 
-const repo = resolve(process.env.WHALELIFE_REPO || join(process.cwd(), '..', '_work', 'whalelife'));
+const repo = resolve(process.env.WHALELIFE_REPO || join(process.cwd(), '..', 'whalelife'));
 const integration = existsSync(join(repo, 'core', 'index.ts')) ? test : test.skip;
 
 integration('one-click wl_memory import generates a fresh export before merging and restoring', async () => {

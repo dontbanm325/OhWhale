@@ -27,7 +27,7 @@ __pycache__/
 .artifacts/
 /whalechat/build/
 /whalechat/dist/
-/_work/app-bundle-info.json
+/build-cache/
 *.zip.tmp
 .DS_Store
 Thumbs.db

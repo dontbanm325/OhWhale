@@ -89,4 +89,4 @@ node --check client.js
 node --test tests/*.test.mjs
 ```
 
-`tests/whalelife-integration.test.mjs` 会导入 WhaleLife 源码的 `boot()`，在临时目录启动真实控制台（随机端口、假模型、不访问外网），实际执行“生成归档 → 合并 → 登录 → `/api/memory/restore` → 再次导入去重”的流程。默认从 `../_work/whalelife` 找上游仓库，可用 `WHALELIFE_REPO` 指定路径；上游仓库需先执行 `npm ci`。如未找到上游源码，该用例会跳过，其余单元测试仍运行。
+`tests/whalelife-integration.test.mjs` 会导入 WhaleLife 源码的 `boot()`，在临时目录启动真实控制台（随机端口、假模型、不访问外网），实际执行“生成归档 → 合并 → 登录 → `/api/memory/restore` → 再次导入去重”的流程。默认从 `../whalelife`（即本仓库 `submodule/whalelife`） 找上游仓库，可用 `WHALELIFE_REPO` 指定路径；上游仓库需先执行 `npm ci`。如未找到上游源码，该用例会跳过，其余单元测试仍运行。
