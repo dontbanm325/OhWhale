@@ -1,0 +1,33 @@
+# ─────────────────────────────────────────────────────────────
+# 交付产物 / 大二进制（本地保留在磁盘上，不纳入 git）
+# ─────────────────────────────────────────────────────────────
+/release/
+/whalechat/android.jar
+/whalechat/assets/runtime/rootfs.tar.gz
+/whalechat/assets/runtime/whalelife-app.zip
+/whalechat/assets/deploy/
+
+# ─────────────────────────────────────────────────────────────
+# 签名与密钥（绝不入库）
+# ─────────────────────────────────────────────────────────────
+/whalechat/signing/*.keystore
+/whalechat/signing/*.jks
+*.jks
+
+# ─────────────────────────────────────────────────────────────
+# 依赖（有 package-lock.json，可用 npm ci 还原）
+# ─────────────────────────────────────────────────────────────
+node_modules/
+
+# ─────────────────────────────────────────────────────────────
+# 构建 / 运行临时产物
+# ─────────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+.artifacts/
+/whalechat/build/
+/whalechat/dist/
+/_work/app-bundle-info.json
+*.zip.tmp
+.DS_Store
+Thumbs.db

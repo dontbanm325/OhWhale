@@ -1,0 +1,5 @@
+id: minimal-chat
+name: 极简对话
+version: 0.1.0
+description: 开启后对话回复采用极简输出：结论先行，删去客套与重复，保留必要信息。
+apiVersion: "1.0.0"

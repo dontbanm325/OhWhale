@@ -1,0 +1,5 @@
+id: deep-thinking
+name: 深度思考
+version: 0.1.0
+description: 仅支持 DeepSeek 账号 V4.1F 的深度思考开关；不写回模型配置。
+apiVersion: "1.0.0"

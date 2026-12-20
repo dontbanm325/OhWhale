@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WhaleLife memory",
+    "description": "DSH memory plugin: maintain shared facts, generate a native WhaleLife .whalemem memory file, and import the merged backup into WhaleLife's memory manager with one click (keeping existing memories and personas before restoring through its own memory manager). Open “WhaleLife memory” in the sidebar, set the WhaleLife root, then use “Generate memory file” and “Import into WhaleLife”; /wlmem and the wl_memory tool expose the same operations. Import requires an initialized WhaleLife instance. When its console is not running, the backup is installed under backups/memory and the page links to WhaleLife's Memory → Backups and restore view for manual restore. No extra model calls are made; exports include user and assistant text only, skip subagent sessions by default, and omit tool calls and reasoning."
+  }
+}

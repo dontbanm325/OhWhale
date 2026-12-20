@@ -1,0 +1,3105 @@
+diff --git a/config.example.json b/config.example.json
+index 9f09926..1b17289 100644
+--- a/config.example.json
++++ b/config.example.json
+@@ -30,7 +30,8 @@
+   "memory": {
+     "root": "memory",
+     "history_enabled": true,
+-    "diary_enabled": false,
++    "diary_enabled": true,
++    "diary_default_v2": true,
+     "compression_trigger_percent": 80,
+     "compression_target_percent": 50,
+     "facts_max_lines": 100
+diff --git a/core/channels.ts b/core/channels.ts
+index 8e6ac32..a27c6ea 100644
+--- a/core/channels.ts
++++ b/core/channels.ts
+@@ -35,6 +35,10 @@ export type ChannelRoute = {
+   permission: Permission;
+   signal?: AbortSignal;
+   origin?: Origin;
++  /** Per-turn deep-thinking toggle from the web UI; only honored for supported models. */
++  deepThinking?: boolean;
++  /** Per-turn web search toggle from the web UI; only explicit false disables it. */
++  webSearch?: boolean;
+   /** Host arrival metadata, never supplied by an inbound payload. */
+   receivedAt?: string;
+   timezone?: string;
+@@ -749,11 +753,14 @@ export class Channels {
+       onWaiting: () => onContext?.({ queued: true }) }, input, undefined, undefined, images);
+   }
+   /** Web keeps its explicit session and streaming protocol, sharing the trusted dispatch path. */
+-  web(id: string, text: string, onChunk: (text: string) => void, onContext?: (value: any) => void, expectedPersona?: string, images?: { mimeType: string; data: Uint8Array }[], input?: TurnInput, onReasoning?: ChannelRoute["onReasoning"]) {
++  web(id: string, text: string, onChunk: (text: string) => void, onContext?: (value: any) => void, expectedPersona?: string, images?: { mimeType: string; data: Uint8Array }[], input?: TurnInput, onReasoning?: ChannelRoute["onReasoning"],
++    options?: { deepThinking?: boolean; webSearch?: boolean }) {
+     if (this.closing) throw Error("渠道服务已关闭");
+     safeId(id);
+     const signal = input ? AbortSignal.any([this.controller.signal, input.signal]) : this.controller.signal;
+     return this.watch(this.generate(id, text, { channel: "web", account: "local", peer: id, signal, onReasoning,
++      ...(options?.deepThinking === undefined ? {} : { deepThinking: options.deepThinking }),
++      ...(options?.webSearch === undefined ? {} : { webSearch: options.webSearch }),
+       origin: { plugin: "core", channel: "web", platform: "控制台" },
+       ...this.policy({ id: "web", account: "local" }) }, onChunk, onContext, expectedPersona, images, input));
+   }
+diff --git a/core/chat-hooks.ts b/core/chat-hooks.ts
+new file mode 100644
+index 0000000..cf89790
+--- /dev/null
++++ b/core/chat-hooks.ts
+@@ -0,0 +1,44 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ */
++/** Shared predicates for per-turn chat overrides. Never persist their result into config. */
++
++/** Only the App-managed DeepSeek account's V4.1 Flash chat models support deep thinking. */
++export function isDeepSeekAccountV41Flash(provider: any): boolean {
++  if (!provider) return false;
++  if (provider.protocol !== "openai-compatible") return false;
++  if (provider.id !== "deepseek-account") return false;
++  const wire = String(provider.model ?? "").toLowerCase();
++  const configId = String(provider.model_id ?? "").toLowerCase();
++  if (wire === "deepseek-flash" || wire === "deepseek-v4.1-flash") return true;
++  const text = wire + " " + configId;
++  return /v4\.?1[^a-z0-9]*flash|flash[^a-z0-9]*v4\.?1/.test(text) && !/v4[^a-z0-9]*pro/.test(text);
++}
++
++/**
++ * Reasoning effort level for an enabled deep-thinking toggle.
++ * Unsupported providers keep their original parameters and get no override at all.
++ */
++export function deepThinkingLevel(provider: any, enabled: boolean | undefined): "low" | "max" | undefined {
++  if (!isDeepSeekAccountV41Flash(provider)) return undefined;
++  return enabled === true ? "max" : "low";
++}
++
++/** Per-turn provider copy; the caller's provider/config object is never mutated. */
++export function withDeepThinking(provider: any, level: "low" | "max" | undefined) {
++  if (!level || !isDeepSeekAccountV41Flash(provider)) return provider;
++  return { ...provider, parameters: { ...provider.parameters, reasoning_effort: level } };
++}
++
++/** Tools owned by the generic web search plugins; surf/bilibili is intentionally not included. */
++export const WEB_SEARCH_OWNERS: ReadonlySet<string> = new Set(["surf", "search-engine"]);
++
++export function isWebSearchTool(entry: any, name?: string): boolean {
++  const owner = typeof entry?.owner === "string" ? entry.owner : "";
++  if (owner) return WEB_SEARCH_OWNERS.has(owner);
++  // Only fall back when the registry entry is unavailable (e.g. minimal test doubles).
++  const toolName = String(name ?? entry?.name ?? "");
++  return WEB_SEARCH_OWNERS.has(entry?.owner ?? "") ||
++    toolName.startsWith("surf_") || toolName.startsWith("search_");
++}
+diff --git a/core/console-access.ts b/core/console-access.ts
+index 1fee682..025b0ae 100644
+--- a/core/console-access.ts
++++ b/core/console-access.ts
+@@ -47,7 +47,8 @@ export class ConsoleAccess {
+   constructor(web: Partial<Settings> & { port?: number }, models: ConfigStore, makeServer: () => Server,
+       revoke: () => void, listInterfaces = interfaces) {
+     this.settings = { host: web.host ?? local, lan_enabled: web.lan_enabled === true,
+-      lan_address: web.lan_address, password: String(web.password ?? "") };
++      // 控制台不再使用访问密码：已存的 config.web.password 一律忽略。
++      lan_address: web.lan_address, password: "" };
+     this.port = web.port ?? 9270;
+     this.models = models;
+     this.makeServer = makeServer;
+@@ -202,7 +203,8 @@ export class ConsoleAccess {
+       if (this.models.snapshot().revision !== input.revision) throw failure("配置已变化，请刷新后重试。", 409);
+       const next = { ...this.settings };
+       if (input.lanEnabled !== undefined) next.lan_enabled = input.lanEnabled;
+-      if (input.password !== undefined) next.password = input.password;
++      // 保存时清空密码（忽略旧 UI 或旧配置残留的 password 字段）。
++      next.password = "";
+       if (input.address !== undefined && input.address !== "") {
+         if (!this.listInterfaces().some(ip => ip.address === input.address) &&
+             !(next.lan_address === input.address && !next.lan_enabled))
+diff --git a/core/index.ts b/core/index.ts
+index 9a51d5a..9b4db4f 100644
+--- a/core/index.ts
++++ b/core/index.ts
+@@ -2,7 +2,8 @@
+  * SPDX-License-Identifier: AGPL-3.0-only
+  * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
+  */
+-import { readFile, writeFile, mkdir } from "node:fs/promises";
++import { readFile, writeFile, rename, unlink, mkdir } from "node:fs/promises";
++import { randomUUID } from "node:crypto";
+ import { resolve, dirname } from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { Diagnostics } from "./diagnostics.ts";
+@@ -32,6 +33,13 @@ import { consoleBrowserUrl, openConsoleBrowser } from "./console-browser.ts";
+ import { watchConsoleStartup } from "./console-startup.ts";
+ import { configureNetworkProxy, summary as networkProxySummary } from "./network-proxy.ts";
+ import { configureDownloadSources } from "./download-sources.ts";
++import { readOptions as readDeepseekAccountOptions } from "./deepseek-account/config.ts";
++import { AccountService as DeepseekAccountService } from "./deepseek-account/account.ts";
++import { ProxyServer as DeepseekAccountProxy } from "./deepseek-account/proxy.ts";
++import { DeepseekAccountStore } from "./deepseek-account/store.ts";
++import { migrateDeepseekAccount } from "./deepseek-account/migrate.ts";
++import { Themes } from "./themes.ts";
++import { migrateDiaryDefault } from "./session-context.ts";
+ 
+ // Only a gated trial can persist the launcher, after all previously running plugins pass.
+ class TrialRuntime extends Runtime {
+@@ -62,8 +70,10 @@ async function initialize(
+   hostStarting: (() => boolean) | undefined,
+   trial: boolean,
+ ) {
++  const configFile = resolve(root, "config/config.json");
++  const configRaw = await readFile(configFile, "utf8");
+   const config = JSON.parse(
+-    (await readFile(resolve(root, "config/config.json"), "utf8")).replace(
++    configRaw.replace(
+       /^\uFEFF/,
+       "",
+     ),
+@@ -73,10 +83,62 @@ async function initialize(
+     config.log,
+     config.providers.map((p: any) => p.api_key),
+   );
++  if (!trial) {
++    const migrated = structuredClone(config);
++    if (migrateDiaryDefault(migrated)) {
++      // Persist before ModelConfig records its revision; keep every existing field.
++      try {
++        const temporary = `${configFile}.${randomUUID()}.tmp`;
++        try {
++          await writeFile(temporary, JSON.stringify(migrated, null, 2) + "\n", {
++            encoding: "utf8", flag: "wx", mode: 0o600,
++          });
++          if (await readFile(configFile, "utf8") !== configRaw)
++            throw Error("配置在启动读取后已被修改，跳过本次写回");
++          await rename(temporary, configFile);
++        } finally {
++          await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
++            if (error.code !== "ENOENT") logger.warn("配置迁移临时文件清理失败", { code: error.code });
++          });
++        }
++        logger.info("自动日记默认配置已迁移", { diary_enabled: migrated.memory?.diary_enabled });
++      } catch (error: any) {
++        logger.warn("自动日记默认配置写回失败，将在下次启动重试", { error: error?.message ?? String(error) });
++      }
++      // Keep this run's in-memory config consistent even if the write was skipped or failed.
++      Object.assign(config, migrated);
++    }
++  }
+   logger.info("WhaleLife 启动");
+   logger.info("配置加载与校验", {
+     providers: config.providers.map((p: any) => p.id),
+   });
++  // DeepSeek 账号是核心原生能力：先迁移旧插件数据并清理旧插件目录，再启动原生服务。
++  // 可逆的宿主升级试验（trial）不执行有副作用的迁移与代理监听。
++  let deepseekAccount: DeepseekAccountService | undefined;
++  let deepseekProxy: DeepseekAccountProxy | undefined;
++  if (!trial) {
++    await migrateDeepseekAccount(root, logger);
++    try {
++      const options = readDeepseekAccountOptions(process.env);
++      const account = new DeepseekAccountService(new DeepseekAccountStore(root, logger), logger, options);
++      await account.init();
++      const proxy = new DeepseekAccountProxy(options, account, logger);
++      deepseekAccount = account;
++      deepseekProxy = proxy;
++      try {
++        await proxy.start();
++        logger.info("DeepSeek 账号服务已就绪", { proxyPort: proxy.port });
++      } catch (error: any) {
++        logger.warn("DeepSeek 本地代理启动失败，账号代理暂不可用", { error: error?.message ?? String(error) });
++      }
++    } catch (error: any) {
++      logger.warn("DeepSeek 账号服务初始化失败", { error: error?.message ?? String(error) });
++      try { deepseekAccount?.dispose(); } catch { /* ignore */ }
++      deepseekAccount = undefined;
++      deepseekProxy = undefined;
++    }
++  }
+   // 出网代理默认关闭；开启后所有主干 fetch 统一走代理，关闭时保持直连。
+   // 配置里的代理地址建不出连接时，退回直连继续启动，不让坏配置卡死整个进程。
+   let proxy;
+@@ -165,6 +227,7 @@ async function initialize(
+     hostStarting,
+     diagnostics,
+     logger,
++    themes: new Themes(runtime, logger),
+     memory,
+     memoryEngine,
+     llm,
+@@ -174,6 +237,9 @@ async function initialize(
+     approval,
+     modelConfig,
+     personaFiles: new PersonaFiles(root, config, logger),
++    deepseekAccount,
++    pluginActive: (id: string) =>
++      runtime.list().some((plugin: any) => plugin.id === id && plugin.status === "active"),
+   };
+   const sessions = new Sessions(root, config, services);
+   services.sessions = sessions;
+@@ -240,6 +306,8 @@ async function initialize(
+     closing = new Promise<void>((resolve, reject) => { resolveClose = resolve; rejectClose = reject; });
+     void (async () => {
+       logger.info("WhaleLife 关闭");
++      try { deepseekProxy?.close(); } catch { /* ignore */ }
++      try { deepseekAccount?.dispose(); } catch { /* ignore */ }
+       await finishConsoleStartup?.();
+       await runtime.finishManagement();
+       runtime.events.emit("whalelife/shutdown", { at: new Date().toISOString() });
+diff --git a/core/memory-archive.ts b/core/memory-archive.ts
+new file mode 100644
+index 0000000..7f8fc0f
+--- /dev/null
++++ b/core/memory-archive.ts
+@@ -0,0 +1,1366 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ */
++/*
++ * ZIP and memory-archive helpers adapted from dsh-whalelife-memory 1.0.0
++ * (lib/zip.js, lib/format.js, lib/whalelife.js).
++ *
++ * MIT License
++ *
++ * Copyright (c) 2026 dsh-whalelife-memory contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++import { createHash, randomBytes, randomUUID } from "node:crypto";
++import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
++import { basename, join, relative, resolve, sep, parse } from "node:path";
++import { crc32 as zlibCrc32, deflateRawSync, inflateRawSync } from "node:zlib";
++
++export const MEMORY_ARCHIVE_FORMAT = "dsh-whalelife-memory/v1";
++export const MEMORY_ARCHIVE_BACKUP_ID_RE = /^memory-\d{8}T\d{9}Z-[a-f0-9]{12}$/;
++export const MEMORY_ARCHIVE_BODY_LIMIT = 512 * 1024 * 1024;
++export const MEMORY_ARCHIVE_MAX_UNCOMPRESSED = 256 * 1024 * 1024;
++export const MEMORY_ARCHIVE_MAX_ITEMS = 20_000;
++const MAX_ZIP_ENTRIES = MEMORY_ARCHIVE_MAX_ITEMS + 2;
++const MAX_FACT_CHARS = 2000;
++const MAX_FACTS_FILE_BYTES = 32 * 1024;
++const MAX_FACT_LINES = 10_000;
++const WARNINGS_LIMIT = 50;
++const HASH_RE = /^[a-f0-9]{64}$/;
++const LOCAL_SIG = 0x04034b50;
++const CENTRAL_SIG = 0x02014b50;
++const EOCD_SIG = 0x06054b50;
++const PERSONA_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}$/;
++const SESSION_ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
++const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
++
++export class MemoryArchiveError extends Error {
++  status: number;
++  constructor(message: string, status = 400) {
++    super(message);
++    this.name = "MemoryArchiveError";
++    this.status = status;
++  }
++}
++
++type ArchiveManifest = {
++  version: 1;
++  id: string;
++  created_at: string;
++  kind: "manual" | "before-restore";
++  files: Array<{ path: string; bytes: number; sha256: string }>;
++  directories: string[];
++  bytes: number;
++  includes_personas: boolean;
++};
++type ArchiveWhalechat = {
++  persona: Array<{ id: string; name: string; model: string | null; permission: string; file: string }>;
++  activePersona: string;
++  webPermission?: string;
++};
++type ParsedArchive = {
++  manifest: ArchiveManifest;
++  bridge: any;
++  dataFiles: Map<string, Buffer>;
++};
++type ImportStats = {
++  sessionsInArchive: number;
++  sessionsCreated: number;
++  sessionsMerged: number;
++  messagesAdded: number;
++  messagesExisting: number;
++  factsAdded: number;
++  factsSkipped: number;
++};
++
++const object = (value: unknown): value is Record<string, any> =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++const stripBom = (value: string) => value.replace(/^\uFEFF/, "");
++const sha256Hex = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
++const compactIso = (date: Date) => date.toISOString().replace(/[-:.]/g, "");
++const pathExists = async (path: string) => {
++  try {
++    await lstat(path);
++    return true;
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
++    throw error;
++  }
++};
++const inside = (base: string, target: string) => {
++  const value = relative(resolve(base), resolve(target));
++  return value === "" || (value !== ".." && !value.startsWith(".." + sep));
++};
++const isSafeSessionId = (value: unknown): value is string =>
++  typeof value === "string" && SESSION_ID_RE.test(value) && !DANGEROUS_KEYS.has(value);
++const isSafePersonaId = (value: unknown): value is string =>
++  typeof value === "string" && PERSONA_ID_RE.test(value) && !DANGEROUS_KEYS.has(value);
++
++function newBackupId(date = new Date(), suffix = randomBytes(6).toString("hex")) {
++  const id = `memory-${compactIso(date)}-${suffix}`;
++  if (!MEMORY_ARCHIVE_BACKUP_ID_RE.test(id))
++    throw new MemoryArchiveError("生成的备份 ID 不符合 WhaleLife 格式", 500);
++  return id;
++}
++
++/* --------------------------------------------------------------------------
++ * ZIP container (adapted from dsh-whalelife-memory lib/zip.js)
++ * ------------------------------------------------------------------------ */
++function crc32(buffer: Buffer) {
++  return zlibCrc32(buffer) >>> 0;
++}
++function dosDateTime(date: Date) {
++  const d = date instanceof Date && Number.isFinite(date.getTime()) ? date : new Date();
++  const year = Math.min(2107, Math.max(1980, d.getFullYear()));
++  return {
++    time: (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2),
++    date: ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate(),
++  };
++}
++export function safeZipPath(input: unknown): string {
++  if (typeof input !== "string" || !input || input.includes("\0"))
++    throw new MemoryArchiveError("ZIP 条目路径无效");
++  const path = input.replaceAll("\\", "/");
++  if (path.startsWith("/") || /^[a-zA-Z]:/.test(path))
++    throw new MemoryArchiveError(`ZIP 条目路径不允许绝对路径：${input}`);
++  const parts = path.split("/");
++  if (parts.some((part) => !part || part === "." || part === ".."))
++    throw new MemoryArchiveError(`ZIP 条目路径不安全：${input}`);
++  if (parts.length > 40 || path.length > 1024)
++    throw new MemoryArchiveError(`ZIP 条目路径过长：${input}`);
++  return path;
++}
++export function createZip(
++  entries: Array<{ path: string; data: Buffer | Uint8Array | string }>,
++  options: { mtime?: Date } = {},
++): Buffer {
++  if (!Array.isArray(entries)) throw new MemoryArchiveError("ZIP 条目必须是数组");
++  if (entries.length > MAX_ZIP_ENTRIES) throw new MemoryArchiveError("ZIP 条目数量过多", 413);
++  const { time, date } = dosDateTime(options.mtime ?? new Date());
++  const normalized = entries.map((entry) => {
++    const path = safeZipPath(entry?.path ?? (entry as any)?.name);
++    const data = Buffer.isBuffer(entry?.data)
++      ? entry.data
++      : entry?.data instanceof Uint8Array
++        ? Buffer.from(entry.data)
++        : Buffer.from(String(entry?.data ?? ""), "utf8");
++    return { path, data };
++  }).sort((a, b) => a.path.localeCompare(b.path));
++  const seen = new Set<string>();
++  const localChunks: Buffer[] = [];
++  const centralChunks: Buffer[] = [];
++  let offset = 0;
++  let totalUncompressed = 0;
++  for (const entry of normalized) {
++    if (seen.has(entry.path)) throw new MemoryArchiveError(`ZIP 条目重复：${entry.path}`);
++    seen.add(entry.path);
++    totalUncompressed += entry.data.length;
++    if (totalUncompressed > MEMORY_ARCHIVE_MAX_UNCOMPRESSED)
++      throw new MemoryArchiveError("ZIP 未压缩内容过大", 413);
++    const name = Buffer.from(entry.path, "utf8");
++    const sum = crc32(entry.data);
++    const deflated = deflateRawSync(entry.data, { level: 9 });
++    const method = deflated.length < entry.data.length ? 8 : 0;
++    const payload = method === 8 ? deflated : entry.data;
++    const local = Buffer.alloc(30);
++    local.writeUInt32LE(LOCAL_SIG, 0);
++    local.writeUInt16LE(20, 4);
++    local.writeUInt16LE(0x0800, 6);
++    local.writeUInt16LE(method, 8);
++    local.writeUInt16LE(time, 10);
++    local.writeUInt16LE(date, 12);
++    local.writeUInt32LE(sum, 14);
++    local.writeUInt32LE(payload.length, 18);
++    local.writeUInt32LE(entry.data.length, 22);
++    local.writeUInt16LE(name.length, 26);
++    local.writeUInt16LE(0, 28);
++    localChunks.push(local, name, payload);
++    const central = Buffer.alloc(46);
++    central.writeUInt32LE(CENTRAL_SIG, 0);
++    central.writeUInt16LE(20, 4);
++    central.writeUInt16LE(20, 6);
++    central.writeUInt16LE(0x0800, 8);
++    central.writeUInt16LE(method, 10);
++    central.writeUInt16LE(time, 12);
++    central.writeUInt16LE(date, 14);
++    central.writeUInt32LE(sum, 16);
++    central.writeUInt32LE(payload.length, 20);
++    central.writeUInt32LE(entry.data.length, 24);
++    central.writeUInt16LE(name.length, 28);
++    central.writeUInt16LE(0, 30);
++    central.writeUInt16LE(0, 32);
++    central.writeUInt16LE(0, 34);
++    central.writeUInt16LE(0, 36);
++    central.writeUInt32LE(0, 38);
++    central.writeUInt32LE(offset, 42);
++    centralChunks.push(central, name);
++    offset += local.length + name.length + payload.length;
++  }
++  const centralSize = centralChunks.reduce((sum, chunk) => sum + chunk.length, 0);
++  const eocd = Buffer.alloc(22);
++  eocd.writeUInt32LE(EOCD_SIG, 0);
++  eocd.writeUInt16LE(0, 4);
++  eocd.writeUInt16LE(0, 6);
++  eocd.writeUInt16LE(normalized.length, 8);
++  eocd.writeUInt16LE(normalized.length, 10);
++  eocd.writeUInt32LE(centralSize, 12);
++  eocd.writeUInt32LE(offset, 16);
++  eocd.writeUInt16LE(0, 20);
++  return Buffer.concat([...localChunks, ...centralChunks, eocd]);
++}
++function findEocd(buffer: Buffer) {
++  const minimum = Math.max(0, buffer.length - 22 - 0xffff);
++  for (let i = buffer.length - 22; i >= minimum; i--) {
++    if (buffer.readUInt32LE(i) !== EOCD_SIG) continue;
++    const commentLength = buffer.readUInt16LE(i + 20);
++    if (i + 22 + commentLength === buffer.length) return i;
++  }
++  throw new MemoryArchiveError("不是有效的 ZIP 文件（缺少目录结尾）");
++}
++export function readZip(input: Buffer | Uint8Array): Map<string, Buffer> {
++  const buffer = Buffer.isBuffer(input) ? input : Buffer.from(input);
++  if (buffer.length > MEMORY_ARCHIVE_BODY_LIMIT)
++    throw new MemoryArchiveError("记忆库文件过大", 413);
++  if (buffer.length < 22) throw new MemoryArchiveError("ZIP 文件过短");
++  const eocd = findEocd(buffer);
++  const disk = buffer.readUInt16LE(eocd + 4);
++  const centralDisk = buffer.readUInt16LE(eocd + 6);
++  const onDisk = buffer.readUInt16LE(eocd + 8);
++  const total = buffer.readUInt16LE(eocd + 10);
++  if (disk !== 0 || centralDisk !== 0 || onDisk !== total)
++    throw new MemoryArchiveError("不支持分卷 ZIP");
++  if (total > MAX_ZIP_ENTRIES) throw new MemoryArchiveError("ZIP 条目数量过多", 413);
++  const centralSize = buffer.readUInt32LE(eocd + 12);
++  const centralOffset = buffer.readUInt32LE(eocd + 16);
++  if (centralOffset + centralSize > eocd)
++    throw new MemoryArchiveError("ZIP 中央目录越界");
++  const files = new Map<string, Buffer>();
++  let cursor = centralOffset;
++  let totalUncompressed = 0;
++  for (let index = 0; index < total; index++) {
++    if (cursor + 46 > eocd || buffer.readUInt32LE(cursor) !== CENTRAL_SIG)
++      throw new MemoryArchiveError("ZIP 中央目录损坏");
++    const flags = buffer.readUInt16LE(cursor + 8);
++    const method = buffer.readUInt16LE(cursor + 10);
++    const crc = buffer.readUInt32LE(cursor + 16);
++    const compressedSize = buffer.readUInt32LE(cursor + 20);
++    const uncompressedSize = buffer.readUInt32LE(cursor + 24);
++    const nameLength = buffer.readUInt16LE(cursor + 28);
++    const extraLength = buffer.readUInt16LE(cursor + 30);
++    const commentLength = buffer.readUInt16LE(cursor + 32);
++    const externalAttributes = buffer.readUInt32LE(cursor + 38);
++    const localOffset = buffer.readUInt32LE(cursor + 42);
++    if (flags & 0x0001) throw new MemoryArchiveError("不支持加密 ZIP");
++    if (![0, 8].includes(method))
++      throw new MemoryArchiveError(`不支持的 ZIP 压缩方式：${method}`);
++    const nameEnd = cursor + 46 + nameLength;
++    if (nameEnd + extraLength + commentLength > eocd)
++      throw new MemoryArchiveError("ZIP 中央目录条目越界");
++    const rawName = buffer.subarray(cursor + 46, nameEnd).toString("utf8");
++    cursor = nameEnd + extraLength + commentLength;
++    const unixMode = (externalAttributes >>> 16) & 0xffff;
++    if ((unixMode & 0o170000) === 0o120000)
++      throw new MemoryArchiveError(`ZIP 不允许符号链接条目：${rawName}`);
++    if (rawName.endsWith("/") && uncompressedSize === 0) {
++      const directory = safeZipPath(rawName.slice(0, -1));
++      if (directory !== "data" && !directory.startsWith("data/"))
++        throw new MemoryArchiveError(`记忆文件包含未知条目：${rawName}`, 400);
++      continue;
++    }
++    const path = safeZipPath(rawName);
++    if (files.has(path)) throw new MemoryArchiveError(`ZIP 条目重复：${path}`);
++    if (localOffset + 30 > centralOffset || buffer.readUInt32LE(localOffset) !== LOCAL_SIG)
++      throw new MemoryArchiveError(`ZIP 本地文件头损坏：${path}`);
++    const localNameLength = buffer.readUInt16LE(localOffset + 26);
++    const localExtraLength = buffer.readUInt16LE(localOffset + 28);
++    const dataStart = localOffset + 30 + localNameLength + localExtraLength;
++    const dataEnd = dataStart + compressedSize;
++    if (dataEnd > centralOffset)
++      throw new MemoryArchiveError(`ZIP 条目内容越界：${path}`);
++    const localName = buffer.subarray(localOffset + 30, localOffset + 30 + localNameLength).toString("utf8");
++    if (localName !== rawName)
++      throw new MemoryArchiveError(`ZIP 本地文件头名称不一致：${path}`);
++    totalUncompressed += uncompressedSize;
++    if (totalUncompressed > MEMORY_ARCHIVE_MAX_UNCOMPRESSED)
++      throw new MemoryArchiveError("ZIP 未压缩内容过大", 413);
++    const payload = buffer.subarray(dataStart, dataEnd);
++    let data: Buffer;
++    try {
++      data = method === 8 ? inflateRawSync(payload) : Buffer.from(payload);
++    } catch {
++      throw new MemoryArchiveError(`ZIP 条目解压失败：${path}`);
++    }
++    if (data.length !== uncompressedSize)
++      throw new MemoryArchiveError(`ZIP 条目大小校验失败：${path}`);
++    if (crc32(data) !== crc)
++      throw new MemoryArchiveError(`ZIP 条目 CRC 校验失败：${path}`);
++    files.set(path, data);
++  }
++  return files;
++}
++
++/* --------------------------------------------------------------------------
++ * Format helpers (adapted from dsh-whalelife-memory lib/format.js)
++ * ------------------------------------------------------------------------ */
++function validateRelativePath(input: unknown): string {
++  if (typeof input !== "string" || !input || input.includes("\0") || input.includes("\\") || input.includes(":"))
++    throw new MemoryArchiveError(`备份路径无效：${String(input)}`);
++  if (input.startsWith("/") || /^[a-zA-Z]:/.test(input))
++    throw new MemoryArchiveError(`备份路径不允许绝对路径：${input}`);
++  if (input.length > 1024) throw new MemoryArchiveError(`备份路径过长：${String(input).slice(0, 120)}`);
++  const parts = input.split("/");
++  if (parts.length > 40 || parts.some((part) => !part || part === "." || part === ".." || /[\u0000-\u001f]/.test(part)))
++    throw new MemoryArchiveError(`备份路径越界：${input}`);
++  return input;
++}
++function normalizeFactText(input: string) {
++  if (typeof input !== "string") throw new MemoryArchiveError("事实必须是文本");
++  const text = input
++    .replace(/\r\n?/g, "\n")
++    .split(/\n+/)
++    .map((line) => line.trim())
++    .filter(Boolean)
++    .join(" ");
++  if (!text) throw new MemoryArchiveError("事实不能为空");
++  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(text))
++    throw new MemoryArchiveError("事实不能包含控制字符或隐藏换行");
++  if (text.startsWith("#")) throw new MemoryArchiveError("事实不能以 # 开头（WhaleLife 将 # 行视为注释）");
++  if (Array.from(text).length > MAX_FACT_CHARS)
++    throw new MemoryArchiveError(`单条事实不能超过 ${MAX_FACT_CHARS} 个字符`);
++  return text;
++}
++function factsFileText(lines: string[]) {
++  return "# facts\n" + (lines.length ? lines.join("\n") + "\n" : "");
++}
++function factsFileBytes(lines: string[]) {
++  return Buffer.byteLength(factsFileText(lines), "utf8");
++}
++function parseFactsFile(raw: string) {
++  return String(raw ?? "")
++    .replace(/^\uFEFF/, "")
++    .replace(/\r\n/g, "\n")
++    .split("\n")
++    .filter((line) => line.trim() && !line.trimStart().startsWith("#"));
++}
++function cleanFactLines(input: string[], options: { maxLines?: number; byteLimit?: number } = {}) {
++  const accepted: string[] = [];
++  const skipped: Array<{ reason: string; value: string }> = [];
++  const seen = new Set<string>();
++  const maxLines = options.maxLines ?? MAX_FACT_LINES;
++  const byteLimit = options.byteLimit ?? MAX_FACTS_FILE_BYTES;
++  for (const value of Array.isArray(input) ? input : []) {
++    let text: string;
++    try {
++      text = normalizeFactText(value);
++    } catch (error) {
++      skipped.push({ reason: String((error as Error)?.message ?? error), value: String(value).slice(0, 120) });
++      continue;
++    }
++    if (seen.has(text)) continue;
++    if (accepted.length >= maxLines) {
++      skipped.push({ reason: "事实条数超过上限", value: text.slice(0, 120) });
++      continue;
++    }
++    const next = [...accepted, text];
++    if (factsFileBytes(next) > byteLimit) {
++      skipped.push({ reason: "事实文件超过 32 KiB 上限", value: text.slice(0, 120) });
++      continue;
++    }
++    seen.add(text);
++    accepted.push(text);
++  }
++  return { accepted, skipped };
++}
++function defaultKnowledgeState() {
++  return {
++    version: 1,
++    facts: { text: "", revision: sha256Hex(""), updated_by: "user", updated_at: "" },
++    history: [],
++    records: [],
++    memberships: [],
++    settings: {
++      enabled: true,
++      half_life_days: 30,
++      recall_tokens: 800,
++      daily_memory_tokens: 500000,
++    },
++    daily: { day: "", reserved: 0 },
++    usage: {
++      chat: { input_tokens: 0, output_tokens: 0, requests: 0, unknown_requests: 0 },
++      memory: { input_tokens: 0, output_tokens: 0, requests: 0, unknown_requests: 0 },
++    },
++    summaries: {},
++    diaries: [],
++    diary_failures: {},
++    trace: { query: "", selected: [], estimated_tokens: 0 },
++  };
++}
++function directoriesForFiles(paths: string[]) {
++  const directories = new Set<string>();
++  for (const path of paths) {
++    const parts = path.split("/");
++    for (let i = 1; i < parts.length; i++) directories.add(parts.slice(0, i).join("/"));
++  }
++  return [...directories].sort();
++}
++function manifestForDataFiles(
++  dataFiles: Map<string, Buffer>,
++  options: { createdAt?: Date; id?: string; kind?: "manual" | "before-restore" } = {},
++): ArchiveManifest {
++  const createdAt = (options.createdAt instanceof Date ? options.createdAt : new Date(options.createdAt ?? Date.now())).toISOString();
++  const files = [...dataFiles.entries()]
++    .filter(([, data]) => data !== undefined)
++    .map(([path, data]) => {
++      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
++      return { path, bytes: bytes.length, sha256: sha256Hex(bytes) };
++    })
++    .sort((a, b) => a.path.localeCompare(b.path));
++  const directories = directoriesForFiles(files.map((file) => file.path));
++  if (files.length + directories.length > MEMORY_ARCHIVE_MAX_ITEMS)
++    throw new MemoryArchiveError("导出内容超过 WhaleLife 备份文件数量上限", 413);
++  return {
++    version: 1,
++    id: options.id ?? newBackupId(options.createdAt instanceof Date ? options.createdAt : new Date(options.createdAt ?? Date.now())),
++    created_at: createdAt,
++    kind: options.kind ?? "manual",
++    files,
++    directories,
++    bytes: files.reduce((sum, file) => sum + file.bytes, 0),
++    includes_personas: files.some((file) => file.path.startsWith("personas/")),
++  };
++}
++
++/* --------------------------------------------------------------------------
++ * Memory tree and backup helpers
++ * ------------------------------------------------------------------------ */
++async function ensureDirectoryChain(path: string, create = false) {
++  const absolute = resolve(path);
++  const anchor = parse(absolute).root;
++  let current = anchor;
++  for (const part of relative(anchor, absolute).split(sep).filter(Boolean)) {
++    current = join(current, part);
++    let info;
++    try {
++      info = await lstat(current);
++    } catch (error) {
++      if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++      await mkdir(current);
++      info = await lstat(current);
++    }
++    if (info.isSymbolicLink() || !info.isDirectory())
++      throw new MemoryArchiveError("记忆与备份路径不能经过符号链接、目录联接或普通文件", 409);
++  }
++}
++async function readRegularTree(root: string) {
++  const info = await lstat(root).catch((error) => {
++    if ((error as NodeJS.ErrnoException).code === "ENOENT")
++      throw new MemoryArchiveError("当前记忆目录不存在，无法导出", 409);
++    throw error;
++  });
++  if (info.isSymbolicLink() || !info.isDirectory())
++    throw new MemoryArchiveError("记忆目录不能是链接或普通文件", 409);
++  const files = new Map<string, Buffer>();
++  const directories: string[] = [];
++  let total = 0;
++  const visit = async (folder: string) => {
++    for (const entry of await readdir(folder, { withFileTypes: true })) {
++      const full = join(folder, entry.name);
++      const relativePath = validateRelativePath(relative(root, full).split(sep).join("/"));
++      const child = await lstat(full);
++      if (child.isSymbolicLink()) throw new MemoryArchiveError("记忆目录中不允许符号链接或目录联接", 409);
++      if (child.isDirectory()) {
++        directories.push(relativePath);
++        await visit(full);
++      } else if (child.isFile() && child.nlink === 1) {
++        const data = await readFile(full);
++        total += data.length;
++        if (total > MEMORY_ARCHIVE_MAX_UNCOMPRESSED)
++          throw new MemoryArchiveError("记忆内容超过导出大小上限", 413);
++        files.set(relativePath, data);
++      } else {
++        throw new MemoryArchiveError("记忆目录中不允许硬链接或特殊文件", 409);
++      }
++      if (files.size + directories.length > MEMORY_ARCHIVE_MAX_ITEMS)
++        throw new MemoryArchiveError("记忆文件数量超过当前管理上限", 413);
++    }
++  };
++  await visit(root);
++  directories.sort();
++  return { files, directories, bytes: total };
++}
++async function copyRegularTree(source: string, target: string) {
++  const info = await lstat(source);
++  if (info.isSymbolicLink() || !info.isDirectory())
++    throw new MemoryArchiveError("记忆目录不能是链接或普通文件", 409);
++  await mkdir(target, { recursive: true, mode: 0o700 });
++  for (const entry of await readdir(source, { withFileTypes: true })) {
++    const from = join(source, entry.name);
++    const to = join(target, entry.name);
++    const child = await lstat(from);
++    if (child.isSymbolicLink()) throw new MemoryArchiveError(`记忆中存在链接：${entry.name}`, 409);
++    if (child.isDirectory()) await copyRegularTree(from, to);
++    else if (child.isFile() && child.nlink === 1) {
++      const data = await readFile(from);
++      await writeFile(to, data, { mode: 0o600 });
++    } else throw new MemoryArchiveError(`记忆中存在不支持的文件：${entry.name}`, 409);
++  }
++}
++async function inventoryBackupTree(root: string) {
++  const files: Array<{ path: string; bytes: number; sha256: string }> = [];
++  const directories: string[] = [];
++  const visit = async (folder: string) => {
++    for (const entry of await readdir(folder, { withFileTypes: true })) {
++      const full = join(folder, entry.name);
++      const relativePath = validateRelativePath(relative(root, full).split(sep).join("/"));
++      const info = await lstat(full);
++      if (info.isSymbolicLink()) throw new MemoryArchiveError("备份数据不允许符号链接或目录联接", 409);
++      if (info.isDirectory()) {
++        directories.push(relativePath);
++        await visit(full);
++      } else if (info.isFile() && info.nlink === 1) {
++        const data = await readFile(full);
++        files.push({ path: relativePath, bytes: info.size, sha256: sha256Hex(data) });
++      } else throw new MemoryArchiveError("备份数据不允许硬链接或特殊文件", 409);
++      if (files.length + directories.length > MEMORY_ARCHIVE_MAX_ITEMS)
++        throw new MemoryArchiveError("记忆文件数量超过 WhaleLife 管理上限", 413);
++    }
++  };
++  await visit(root);
++  files.sort((a, b) => a.path.localeCompare(b.path));
++  directories.sort();
++  return { files, directories, bytes: files.reduce((sum, file) => sum + file.bytes, 0) };
++}
++async function cleanupTempDir(temp: string, backupRoot: string, logger?: any) {
++  try {
++    const target = resolve(temp);
++    if (!inside(resolve(backupRoot), target) || target === resolve(backupRoot) || !basename(target).startsWith(".pending-")) return;
++    await rm(target, { recursive: true, force: true });
++  } catch (error) {
++    try { logger?.warn?.("记忆库导入临时目录清理失败", { error }); } catch { /* ignore */ }
++  }
++}
++async function removeBackupFolder(backupRoot: string, id: string, logger?: any) {
++  if (!MEMORY_ARCHIVE_BACKUP_ID_RE.test(id))
++    throw new MemoryArchiveError("备份 ID 无效", 500);
++  const folder = join(resolve(backupRoot), id);
++  if (!inside(resolve(backupRoot), folder) || resolve(folder) === resolve(backupRoot))
++    throw new MemoryArchiveError("备份路径越界", 500);
++  try {
++    await rm(folder, { recursive: true, force: true });
++  } catch (error) {
++    try { logger?.warn?.("记忆库导入失败后的备份清理失败", { id, error }); } catch { /* ignore */ }
++  }
++}
++async function publishBackupDirectory(input: {
++  backupRoot: string;
++  temp: string;
++  dataDir: string;
++  createdAt: Date;
++}) {
++  const tree = await inventoryBackupTree(input.dataDir);
++  let backupId = newBackupId(input.createdAt);
++  while (await pathExists(join(input.backupRoot, backupId))) backupId = newBackupId(input.createdAt);
++  const manifest: ArchiveManifest = {
++    version: 1,
++    id: backupId,
++    created_at: input.createdAt.toISOString(),
++    kind: "manual",
++    files: tree.files,
++    directories: tree.directories,
++    bytes: tree.bytes,
++    includes_personas: tree.files.some((file) => file.path.startsWith("personas/")),
++  };
++  await writeFile(join(input.temp, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", {
++    flag: "wx",
++    mode: 0o600,
++  });
++  const folder = join(input.backupRoot, backupId);
++  await rename(input.temp, folder);
++  return { backupId, folder, manifest };
++}
++async function installDataToBackup(input: {
++  backupRoot: string;
++  dataFiles: Map<string, Buffer>;
++  createdAt: Date;
++}): Promise<{ backupId: string; folder: string; manifest: ArchiveManifest }> {
++  await ensureDirectoryChain(input.backupRoot, true);
++  const temp = join(input.backupRoot, `.pending-${randomUUID()}`);
++  let done = false;
++  try {
++    await mkdir(temp, { mode: 0o700 });
++    const dataDir = join(temp, "data");
++    await mkdir(dataDir, { mode: 0o700 });
++    const dirs = new Set<string>();
++    for (const path of input.dataFiles.keys()) {
++      validateRelativePath(path);
++      const parts = path.split("/");
++      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
++    }
++    for (const dir of [...dirs].sort((a, b) => a.split("/").length - b.split("/").length))
++      await mkdir(join(dataDir, ...dir.split("/")), { recursive: true, mode: 0o700 });
++    for (const [path, data] of [...input.dataFiles.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
++      validateRelativePath(path);
++      await writeFile(join(dataDir, ...path.split("/")), data, { flag: "wx", mode: 0o600 });
++    }
++    const result = await publishBackupDirectory({
++      backupRoot: input.backupRoot,
++      temp,
++      dataDir,
++      createdAt: input.createdAt,
++    });
++    done = true;
++    return result;
++  } finally {
++    if (!done) await cleanupTempDir(temp, input.backupRoot);
++  }
++}
++
++/* --------------------------------------------------------------------------
++ * Archive parsing / validation
++ * ------------------------------------------------------------------------ */
++function validateArchiveIndex(dataFiles: Map<string, Buffer>) {
++  const raw = dataFiles.get("index.json");
++  if (!raw) throw new MemoryArchiveError("记忆文件缺少 data/index.json", 400);
++  let index: any;
++  try {
++    index = JSON.parse(stripBom(raw.toString("utf8")));
++  } catch {
++    throw new MemoryArchiveError("记忆文件中的 data/index.json 不是有效 JSON", 400);
++  }
++  if (!object(index) || !object(index.sessions))
++    throw new MemoryArchiveError("记忆文件中的 data/index.json 结构无效", 400);
++  return index;
++}
++function assertManifest(manifest: any, dataFiles: Map<string, Buffer>) {
++  if (
++    !object(manifest) || manifest.version !== 1 ||
++    typeof manifest.id !== "string" || !MEMORY_ARCHIVE_BACKUP_ID_RE.test(manifest.id) ||
++    typeof manifest.created_at !== "string" || !Number.isFinite(Date.parse(manifest.created_at)) ||
++    !["manual", "before-restore"].includes(manifest.kind) ||
++    !Array.isArray(manifest.files) || !Array.isArray(manifest.directories) ||
++    manifest.files.length + manifest.directories.length > MEMORY_ARCHIVE_MAX_ITEMS ||
++    !Number.isSafeInteger(manifest.bytes) || manifest.bytes < 0
++  )
++    throw new MemoryArchiveError("记忆文件清单格式无效", 400);
++  const listed = new Set<string>();
++  let total = 0;
++  for (const file of manifest.files) {
++    if (!object(file)) throw new MemoryArchiveError("记忆文件清单中的文件项无效", 400);
++    const path = validateRelativePath(file.path);
++    if (
++      listed.has(path) || !Number.isSafeInteger(file.bytes) || file.bytes < 0 ||
++      typeof file.sha256 !== "string" || !HASH_RE.test(file.sha256)
++    )
++      throw new MemoryArchiveError("记忆文件清单中的文件项无效", 400);
++    const data = dataFiles.get(path);
++    if (!data) throw new MemoryArchiveError(`记忆文件缺少数据：${path}`, 400);
++    if (data.length !== file.bytes || sha256Hex(data) !== file.sha256)
++      throw new MemoryArchiveError(`记忆文件校验失败：${path}`, 400);
++    listed.add(path);
++    total += file.bytes;
++  }
++  if (total !== manifest.bytes) throw new MemoryArchiveError("记忆文件总大小校验失败", 400);
++  for (const path of dataFiles.keys()) {
++    if (!listed.has(path)) throw new MemoryArchiveError(`记忆文件包含清单外的数据：${path}`, 400);
++  }
++  const directories = new Set<string>();
++  for (const directory of manifest.directories) {
++    const path = validateRelativePath(directory);
++    if (directories.has(path) || listed.has(path))
++      throw new MemoryArchiveError("记忆文件清单中的目录项无效", 400);
++    directories.add(path);
++  }
++  const actualDirectories = directoriesForFiles([...dataFiles.keys()]);
++  if (directories.size !== actualDirectories.length || actualDirectories.some((path) => !directories.has(path)))
++    throw new MemoryArchiveError("记忆文件目录清单与内容不一致", 400);
++}
++export async function readMemoryArchive(input: Buffer | Uint8Array): Promise<ParsedArchive> {
++  const entries = readZip(input);
++  const manifestRaw = entries.get("manifest.json");
++  if (!manifestRaw) throw new MemoryArchiveError("记忆文件缺少 manifest.json", 400);
++  let manifest: any;
++  try {
++    manifest = JSON.parse(stripBom(manifestRaw.toString("utf8")));
++  } catch {
++    throw new MemoryArchiveError("记忆文件 manifest.json 不是有效 JSON", 400);
++  }
++  const dataFiles = new Map<string, Buffer>();
++  for (const [path, data] of entries) {
++    if (path === "manifest.json" || path === "bridge.json") continue;
++    if (!path.startsWith("data/"))
++      throw new MemoryArchiveError(`记忆文件包含未知条目：${path}`, 400);
++    const relativePath = validateRelativePath(path.slice("data/".length));
++    dataFiles.set(relativePath, data);
++  }
++  assertManifest(manifest, dataFiles);
++  const bridgeRaw = entries.get("bridge.json");
++  if (!bridgeRaw) throw new MemoryArchiveError("记忆文件缺少 bridge.json", 400);
++  let bridge: any;
++  try {
++    bridge = JSON.parse(stripBom(bridgeRaw.toString("utf8")));
++  } catch {
++    throw new MemoryArchiveError("记忆文件 bridge.json 不是有效 JSON", 400);
++  }
++  if (!object(bridge) || bridge.format !== MEMORY_ARCHIVE_FORMAT || bridge.version !== 1)
++    throw new MemoryArchiveError("这不是 dsh-whalelife-memory 导出的记忆文件（缺少兼容的 bridge.json）", 400);
++  return { manifest, bridge, dataFiles };
++}
++function parseWhalechat(value: unknown, dataFiles: Map<string, Buffer>): ArchiveWhalechat {
++  if (!object(value)) throw new MemoryArchiveError("记忆库文件中的人格元数据无效", 400);
++  if (!Array.isArray(value.personas)) throw new MemoryArchiveError("记忆库文件中的人格列表无效", 400);
++  const seen = new Set<string>();
++  const personas: ArchiveWhalechat["persona"] = [];
++  for (const item of value.personas) {
++    if (!object(item)) throw new MemoryArchiveError("记忆库文件中的人格项无效", 400);
++    if (!isSafePersonaId(item.id)) throw new MemoryArchiveError("记忆库文件中的人格 ID 无效", 400);
++    const personaId = item.id;
++    if (seen.has(personaId)) throw new MemoryArchiveError(`记忆库文件中的人格 ID 重复：${personaId}`, 400);
++    seen.add(personaId);
++    const name = typeof item.name === "string" ? item.name.trim() : "";
++    if (!name || /[\u0000-\u001f]/.test(name) || name.length > 100)
++      throw new MemoryArchiveError("记忆库文件中的人格名称无效", 400);
++    let permission = "ask";
++    if (item.permission !== undefined) {
++      if (!["ask", "full", "off"].includes(item.permission))
++        throw new MemoryArchiveError("记忆库文件中的人格权限无效", 400);
++      permission = item.permission;
++    }
++    let model: string | null = null;
++    if (item.model !== undefined && item.model !== null) {
++      if (typeof item.model !== "string" || !item.model.trim() || item.model.length > 120)
++        throw new MemoryArchiveError("记忆库文件中的人格模型无效", 400);
++      model = item.model;
++    }
++    if (item.file !== undefined) {
++      if (typeof item.file !== "string" || !item.file)
++        throw new MemoryArchiveError("记忆库文件中的人格文件路径无效", 400);
++      validateRelativePath(item.file);
++    }
++    const personaPath = `personas/${personaId}.md`;
++    if (!dataFiles.has(personaPath))
++      throw new MemoryArchiveError(`记忆库文件缺少人格文件：${personaPath}`, 400);
++    personas.push({ id: personaId, name, model, permission, file: personaPath });
++  }
++  if (typeof value.activePersona !== "string" || !seen.has(value.activePersona))
++    throw new MemoryArchiveError("记忆库文件的人格元数据缺少有效的当前人格", 400);
++  let webPermission: string | undefined;
++  if (value.webPermission !== undefined) {
++    if (typeof value.webPermission !== "string" || !["off", "ask", "full"].includes(value.webPermission))
++      throw new MemoryArchiveError("记忆库文件的网页权限设置无效", 400);
++    webPermission = value.webPermission;
++  }
++  return { persona: personas, activePersona: value.activePersona, ...(webPermission ? { webPermission } : {}) };
++}
++function normalizeWarnings(value: unknown) {
++  if (!Array.isArray(value)) return [] as string[];
++  return value.filter((item): item is string => typeof item === "string").slice(0, WARNINGS_LIMIT);
++}
++function liveSessionId(index: any, id: unknown) {
++  return typeof id === "string" && isSafeSessionId(id) && Object.hasOwn(index.sessions, id) &&
++    object(index.sessions[id]) && !index.sessions[id].deleted ? id : null;
++}
++function archiveCounts(bridge: any, index: any, dataFiles: Map<string, Buffer>) {
++  const source = object(bridge?.counts) ? bridge.counts : {};
++  const count = (key: string) =>
++    Number.isSafeInteger(source[key]) && source[key] >= 0 ? source[key] as number : undefined;
++  const liveIds = Object.keys(index.sessions).filter((id) => liveSessionId(index, id));
++  let messages = 0;
++  for (const [path, data] of dataFiles) {
++    const match = /^sessions\/([a-zA-Z0-9_-]{1,100})(?:\/episodes\/[^/]+|)\.jsonl$/.exec(path);
++    if (!match || !liveIds.includes(match[1])) continue;
++    for (const line of data.toString("utf8").split("\n")) if (line.trim()) messages++;
++  }
++  return {
++    sessions: count("sessions") ?? liveIds.length,
++    messages: count("messages") ?? messages,
++    facts: count("facts") ?? parseFactsFile(dataFiles.get("facts.md")?.toString("utf8") ?? "").length,
++  };
++}
++
++/* --------------------------------------------------------------------------
++ * Export
++ * ------------------------------------------------------------------------ */
++let packageVersionPromise: Promise<string> | undefined;
++async function whaleLifeVersion() {
++  packageVersionPromise ??= readFile(new URL("../package.json", import.meta.url), "utf8")
++    .then((raw) => {
++      const value = JSON.parse(raw);
++      return typeof value?.version === "string" && value.version ? value.version : "unknown";
++    })
++    .catch(() => "unknown");
++  return packageVersionPromise;
++}
++export async function buildMemoryArchive(input: {
++  root: string;
++  projectRoot: string;
++  modelConfig?: any;
++  config?: any;
++  version?: string;
++  now?: Date;
++}) {
++  const root = resolve(input.root);
++  const projectRoot = resolve(input.projectRoot ?? ".");
++  const now = input.now instanceof Date && Number.isFinite(input.now.getTime()) ? input.now : new Date();
++  const tree = await readRegularTree(root);
++  const files = tree.files;
++  const indexRaw = files.get("index.json");
++  if (!indexRaw) throw new MemoryArchiveError("当前记忆缺少 index.json，无法导出", 409);
++  let index: any;
++  try {
++    index = JSON.parse(stripBom(indexRaw.toString("utf8")));
++  } catch {
++    throw new MemoryArchiveError("当前记忆索引损坏，无法导出", 409);
++  }
++  if (!object(index) || !object(index.sessions))
++    throw new MemoryArchiveError("当前记忆索引结构无效，无法导出", 409);
++  const warnings: string[] = [];
++  const config: any = input.config ?? input.modelConfig?.config ?? input.modelConfig?.source ?? {};
++  const rawPersonas = object(config.personas) ? config.personas : {};
++  const personas: ArchiveWhalechat["persona"] = [];
++  const validPersonaIds = new Set<string>();
++  for (const [personaId, raw] of Object.entries<any>(rawPersonas)) {
++    if (!isSafePersonaId(personaId)) {
++      warnings.push(`人格 ID 无效，已跳过：${String(personaId).slice(0, 80)}`);
++      continue;
++    }
++    if (!object(raw)) {
++      warnings.push(`人格 ${personaId} 的配置无效，已跳过`);
++      continue;
++    }
++    let personaFile: string | null = null;
++    if (typeof raw.file === "string" && raw.file.trim()) {
++      const absolute = resolve(projectRoot, raw.file);
++      const rel = relative(root, absolute).split(sep).join("/");
++      if (rel && rel !== ".." && !rel.startsWith("../") && files.has(rel)) personaFile = rel;
++    }
++    if (!personaFile) {
++      warnings.push(`人格 ${personaId} 的文件不存在于记忆目录，已跳过`);
++      continue;
++    }
++    let name = typeof raw.name === "string" ? raw.name.trim() : "";
++    if (!name || /[\u0000-\u001f]/.test(name) || name.length > 100) name = personaId;
++    let permission = "ask";
++    if (raw.permission !== undefined) {
++      if (["ask", "full", "off"].includes(raw.permission)) permission = raw.permission;
++      else warnings.push(`人格 ${personaId} 的权限无效，已按 ask 导出`);
++    }
++    const model = typeof raw.model === "string" && raw.model ? raw.model : null;
++    personas.push({ id: personaId, name, model, permission, file: personaFile });
++    validPersonaIds.add(personaId);
++  }
++  const configuredActive = typeof config.channels?.web?.persona === "string"
++    ? config.channels.web.persona
++    : typeof input.modelConfig?.source?.activePersona === "string"
++      ? input.modelConfig.source.activePersona
++      : null;
++  let activePersona: string | null = configuredActive && validPersonaIds.has(configuredActive) ? configuredActive : null;
++  if (!activePersona && personas.length) {
++    activePersona = personas[0].id;
++    if (configuredActive) warnings.push(`当前人格 ${configuredActive} 不可用，导出时改用 ${activePersona}`);
++  }
++  let webPermission: string | undefined;
++  if (config.channels?.web?.permission !== undefined) {
++    if (["off", "ask", "full"].includes(config.channels.web.permission))
++      webPermission = config.channels.web.permission;
++    else warnings.push("网页权限设置无效，已忽略");
++  }
++  const liveIds = Object.keys(index.sessions).filter((id) => liveSessionId(index, id));
++  const liveSet = new Set(liveIds);
++  const messageCounts = new Map<string, number>();
++  for (const [path, data] of files) {
++    const match = /^sessions\/([a-zA-Z0-9_-]{1,100})(?:\/episodes\/[^/]+|)\.jsonl$/.exec(path);
++    if (!match) continue;
++    const sessionId = match[1];
++    if (!liveSet.has(sessionId)) continue;
++    let count = 0;
++    for (const line of data.toString("utf8").split("\n")) if (line.trim()) count++;
++    messageCounts.set(sessionId, (messageCounts.get(sessionId) ?? 0) + count);
++  }
++  let messages = 0;
++  const sessions = liveIds.map((sessionId) => {
++    const meta = index.sessions[sessionId];
++    const count = messageCounts.get(sessionId) ?? 0;
++    messages += count;
++    return {
++      whalelifeSessionId: sessionId,
++      name: typeof meta.name === "string" && meta.name.trim() ? meta.name : sessionId,
++      messages: count,
++      createdAt: typeof meta.createdAt === "string" ? meta.createdAt : null,
++      updatedAt: typeof meta.updatedAt === "string" ? meta.updatedAt : null,
++      file: typeof meta.file === "string" ? meta.file : null,
++    };
++  }).sort((a, b) => String(b.updatedAt ?? "").localeCompare(String(a.updatedAt ?? "")) || a.whalelifeSessionId.localeCompare(b.whalelifeSessionId));
++  const facts = parseFactsFile(files.get("facts.md")?.toString("utf8") ?? "").length;
++  const currentSession = liveSessionId(index, index.current_session);
++  const manifest = manifestForDataFiles(files, { createdAt: now, kind: "manual" });
++  const bridge: any = {
++    format: MEMORY_ARCHIVE_FORMAT,
++    version: 1,
++    exportedAt: now.toISOString(),
++    archiveId: manifest.id,
++    source: {
++      app: "WhaleLife",
++      plugin: "whalelife-memory-archive",
++      version: input.version ?? await whaleLifeVersion(),
++    },
++    sessions,
++    counts: { sessions: sessions.length, messages, facts },
++    warnings: warnings.slice(0, WARNINGS_LIMIT),
++  };
++  if (activePersona && personas.length) {
++    bridge.whalechat = {
++      activePersona,
++      personas,
++      ...(webPermission ? { webPermission } : {}),
++      currentSession,
++    };
++  } else {
++    warnings.push("当前没有可用的人格配置；导入时将按合并模式保留目标人格");
++    bridge.warnings = warnings.slice(0, WARNINGS_LIMIT);
++  }
++  const entries = [
++    { path: "manifest.json", data: JSON.stringify(manifest, null, 2) + "\n" },
++    { path: "bridge.json", data: JSON.stringify(bridge, null, 2) + "\n" },
++    ...[...files].map(([path, data]) => ({ path: `data/${validateRelativePath(path)}`, data })),
++  ];
++  const buffer = createZip(entries, { mtime: now });
++  return { buffer, archiveId: manifest.id, manifest, bridge, dataFiles: files };
++}
++export function exportMemoryArchive(services: any) {
++  const admin = services?.memoryAdmin;
++  const memory = services?.memory;
++  const run = () => buildMemoryArchive({
++    root: resolve(admin?.root ?? memory?.root ?? join(resolve(services?.sessions?.root ?? "."), "memory")),
++    projectRoot: resolve(admin?.projectRoot ?? services?.sessions?.root ?? "."),
++    modelConfig: services?.modelConfig,
++    version: typeof services?.version === "string" ? services.version : undefined,
++    now: new Date(),
++  });
++  return memory && typeof memory.serial === "function" ? memory.serial(run) : run();
++}
++
++/* --------------------------------------------------------------------------
++ * Merge (adapted from dsh-whalelife-memory lib/whalelife.js)
++ * ------------------------------------------------------------------------ */
++async function readJsonlFile(file: string) {
++  const raw = await readFile(file, "utf8");
++  const rows: any[] = [];
++  let lineNumber = 0;
++  for (const line of raw.split("\n")) {
++    lineNumber++;
++    if (!line.trim()) continue;
++    let row: any;
++    try {
++      row = JSON.parse(line);
++    } catch {
++      throw new MemoryArchiveError(`当前记忆会话记录损坏（${file}:${lineNumber}），已取消导入`, 409);
++    }
++    if (!object(row)) throw new MemoryArchiveError("当前记忆会话记录格式异常，已取消导入", 409);
++    rows.push(row);
++  }
++  return rows;
++}
++const monthOf = (value: unknown, fallback: string) =>
++  typeof value === "string" && /^\d{4}-\d{2}/.test(value) ? value.slice(0, 7) : fallback;
++async function mergeIntoTree(input: {
++  dataDir: string;
++  archiveIndex: any;
++  archiveDataFiles: Map<string, Buffer>;
++  now: Date;
++}): Promise<{ stats: ImportStats; warnings: string[] }> {
++  const { dataDir, archiveIndex, archiveDataFiles, now } = input;
++  const nowIso = now.toISOString();
++  const fallbackMonth = nowIso.slice(0, 7);
++  const stats: ImportStats = {
++    sessionsInArchive: 0,
++    sessionsCreated: 0,
++    sessionsMerged: 0,
++    messagesAdded: 0,
++    messagesExisting: 0,
++    factsAdded: 0,
++    factsSkipped: 0,
++  };
++  const warnings: string[] = [];
++  const indexPath = join(dataDir, "index.json");
++  let indexRaw: string;
++  try {
++    indexRaw = await readFile(indexPath, "utf8");
++  } catch {
++    throw new MemoryArchiveError("当前记忆索引无法读取，已取消导入", 409);
++  }
++  let index: any;
++  try {
++    index = JSON.parse(stripBom(indexRaw));
++  } catch {
++    throw new MemoryArchiveError("当前记忆索引无法解析，已取消导入", 409);
++  }
++  if (!object(index) || !object(index.sessions))
++    throw new MemoryArchiveError("当前记忆索引结构无效，已取消导入", 409);
++  if (!Number.isInteger(index.version)) index.version = 1;
++  const archiveSessionEntries = Object.entries<any>(archiveIndex.sessions)
++    .filter(([, meta]) => object(meta) && !meta.deleted);
++  const archiveSessionIds: string[] = [];
++  for (const [sessionId, archiveMeta] of archiveSessionEntries) {
++    if (!isSafeSessionId(sessionId))
++      throw new MemoryArchiveError(`记忆文件中的会话 ID 无效：${sessionId}`, 400);
++    archiveSessionIds.push(sessionId);
++    stats.sessionsInArchive++;
++    const archiveRows: any[] = [];
++    const prefix = `sessions/${sessionId}/episodes/`;
++    const episodeFiles = [...archiveDataFiles.keys()]
++      .filter((path) => path.startsWith(prefix) && path.endsWith(".jsonl"))
++      .sort();
++    for (const path of episodeFiles) {
++      let lineNumber = 0;
++      for (const line of archiveDataFiles.get(path)!.toString("utf8").split("\n")) {
++        lineNumber++;
++        if (!line.trim()) continue;
++        let row: any;
++        try {
++          row = JSON.parse(line);
++        } catch {
++          throw new MemoryArchiveError(`记忆文件中的会话记录损坏（${path}:${lineNumber}）`, 400);
++        }
++        if (!object(row)) throw new MemoryArchiveError("记忆文件中的会话记录无效", 400);
++        if (!row.id)
++          row.id = `archive-${sessionId}-${lineNumber}-${sha256Hex(JSON.stringify(row)).slice(0, 8)}`;
++        row.session = sessionId;
++        archiveRows.push(row);
++      }
++    }
++    const sessionDir = join(dataDir, "sessions", sessionId);
++    const episodesDir = join(sessionDir, "episodes");
++    let existingEpisodeNames: string[] = [];
++    try {
++      existingEpisodeNames = (await readdir(episodesDir))
++        .filter((name) => name.endsWith(".jsonl"))
++        .sort((a, b) => a === "legacy.jsonl" ? -1 : b === "legacy.jsonl" ? 1 : a.localeCompare(b));
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++    }
++    const existingRows: any[] = [];
++    for (const name of existingEpisodeNames)
++      existingRows.push(...await readJsonlFile(join(episodesDir, name)));
++    const combined: Array<{ row: any; order: number }> = [];
++    const byId = new Map<string, any>();
++    let sequence = 0;
++    for (const row of existingRows) {
++      const copy = { ...row };
++      const key = typeof copy.id === "string" && copy.id ? copy.id : `existing-${++sequence}`;
++      if (typeof copy.id === "string" && copy.id) byId.set(copy.id, copy);
++      combined.push({ row: copy, order: sequence++ });
++      void key;
++    }
++    let added = 0;
++    for (const row of archiveRows) {
++      if (byId.has(row.id)) {
++        stats.messagesExisting++;
++        continue;
++      }
++      const copy = { ...row, session: sessionId };
++      byId.set(copy.id, copy);
++      combined.push({ row: copy, order: sequence++ });
++      added++;
++    }
++    stats.messagesAdded += added;
++    const rawMeta = Object.hasOwn(index.sessions, sessionId) ? index.sessions[sessionId] : undefined;
++    if (rawMeta !== undefined && rawMeta !== null && !object(rawMeta))
++      throw new MemoryArchiveError("当前记忆索引会话记录损坏，已取消导入", 409);
++    const previousMeta = rawMeta && !rawMeta.deleted ? rawMeta : null;
++    const sessionWasPresent = previousMeta !== null;
++    if (combined.length) {
++      const sorted = combined
++        .map((item) => ({ ...item, ms: Date.parse(item.row.ts) }))
++        .sort((a, b) =>
++          (Number.isFinite(a.ms) ? a.ms : Number.POSITIVE_INFINITY) -
++            (Number.isFinite(b.ms) ? b.ms : Number.POSITIVE_INFINITY) || a.order - b.order);
++      const months = new Map<string, any[]>();
++      for (const item of sorted) {
++        const month = monthOf(item.row.ts, fallbackMonth);
++        if (!months.has(month)) months.set(month, []);
++        months.get(month)!.push(item.row);
++      }
++      for (const name of existingEpisodeNames) await rm(join(episodesDir, name), { force: true });
++      await mkdir(episodesDir, { recursive: true, mode: 0o700 });
++      const sortedMonths = [...months.keys()].sort();
++      for (const month of sortedMonths) {
++        const content = months.get(month)!.map((row) => JSON.stringify(row)).join("\n") + "\n";
++        await writeFile(join(episodesDir, `${month}.jsonl`), content, { encoding: "utf8", mode: 0o600 });
++      }
++      const lastMonth = sortedMonths.at(-1) ?? fallbackMonth;
++      const timestamps = combined
++        .map((item) => item.row.ts)
++        .filter((ts) => typeof ts === "string" && Number.isFinite(Date.parse(ts)))
++        .sort();
++      const firstTs = timestamps[0];
++      const lastTs = timestamps.at(-1);
++      const nextMeta = {
++        ...(previousMeta ?? {}),
++        createdAt: previousMeta?.createdAt ?? archiveMeta.createdAt ?? firstTs ?? nowIso,
++        updatedAt: previousMeta
++          ? (added > 0 ? nowIso : previousMeta.updatedAt ?? archiveMeta.updatedAt ?? lastTs ?? nowIso)
++          : (lastTs ?? archiveMeta.updatedAt ?? nowIso),
++        file: `sessions/${sessionId}/episodes/${lastMonth}.jsonl`,
++        format: 2,
++        ...(typeof previousMeta?.name === "string" && previousMeta.name.trim()
++          ? { name: previousMeta.name }
++          : {
++              name: typeof archiveMeta.name === "string" && archiveMeta.name.trim()
++                ? archiveMeta.name.slice(0, 80)
++                : sessionId,
++            }),
++      };
++      index.sessions[sessionId] = nextMeta;
++      await writeFile(join(sessionDir, "session.json"), JSON.stringify(nextMeta, null, 2) + "\n", {
++        encoding: "utf8",
++        mode: 0o600,
++      });
++    } else if (!previousMeta) {
++      const nextMeta = {
++        ...archiveMeta,
++        createdAt: archiveMeta.createdAt ?? nowIso,
++        updatedAt: archiveMeta.updatedAt ?? nowIso,
++        file: `sessions/${sessionId}/episodes/${fallbackMonth}.jsonl`,
++        format: 2,
++        name: typeof archiveMeta.name === "string" && archiveMeta.name.trim()
++          ? archiveMeta.name.slice(0, 80)
++          : sessionId,
++      };
++      index.sessions[sessionId] = nextMeta;
++      await mkdir(episodesDir, { recursive: true, mode: 0o700 });
++      await writeFile(join(episodesDir, `${fallbackMonth}.jsonl`), "", { encoding: "utf8", mode: 0o600 });
++      await writeFile(join(sessionDir, "session.json"), JSON.stringify(nextMeta, null, 2) + "\n", {
++        encoding: "utf8",
++        mode: 0o600,
++      });
++    }
++    if (sessionWasPresent) stats.sessionsMerged++;
++    else stats.sessionsCreated++;
++    const statePath = join(sessionDir, "knowledge", "state.json");
++    if (!(await pathExists(statePath))) {
++      const archiveState = archiveDataFiles.get(`sessions/${sessionId}/knowledge/state.json`);
++      await mkdir(join(sessionDir, "knowledge"), { recursive: true, mode: 0o700 });
++      await writeFile(
++        statePath,
++        archiveState ?? JSON.stringify(defaultKnowledgeState(), null, 2) + "\n",
++        { mode: 0o600 },
++      );
++    }
++  }
++  const factsPath = join(dataDir, "facts.md");
++  let factsRaw = "# facts\n";
++  try {
++    factsRaw = await readFile(factsPath, "utf8");
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
++  }
++  const factLines = factsRaw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
++  while (factLines.length && factLines.at(-1) === "") factLines.pop();
++  if (!factLines.length) factLines.push("# facts");
++  const existingFacts = new Set(parseFactsFile(factLines.join("\n")));
++  const archiveFacts = parseFactsFile(archiveDataFiles.get("facts.md")?.toString("utf8") ?? "");
++  for (const rawFact of archiveFacts) {
++    let fact: string;
++    try {
++      fact = normalizeFactText(rawFact);
++    } catch (error) {
++      stats.factsSkipped++;
++      warnings.push(`事实已跳过：${String((error as Error)?.message ?? error)}`);
++      continue;
++    }
++    if (existingFacts.has(fact)) continue;
++    const candidate = [...factLines, fact];
++    const candidateNonComment = parseFactsFile(candidate.join("\n"));
++    const candidateBytes = Buffer.byteLength(candidate.join("\n") + "\n", "utf8");
++    if (candidateNonComment.length > MAX_FACT_LINES || candidateBytes > MAX_FACTS_FILE_BYTES) {
++      stats.factsSkipped++;
++      warnings.push("事实已跳过：合并后将超过 WhaleLife 的事实数量或 32 KiB 上限");
++      continue;
++    }
++    factLines.push(fact);
++    existingFacts.add(fact);
++    stats.factsAdded++;
++  }
++  await writeFile(factsPath, factLines.join("\n") + "\n", { encoding: "utf8", mode: 0o600 });
++  const liveSession = (id: unknown) => liveSessionId(index, id) !== null;
++  if (!liveSession(index.current_session)) {
++    if (liveSession(archiveIndex.current_session))
++      index.current_session = archiveIndex.current_session;
++    else if (archiveSessionIds.some(liveSession))
++      index.current_session = archiveSessionIds.find(liveSession);
++    else if (typeof index.current_session !== "string") {
++      const first = Object.keys(index.sessions).find(liveSession);
++      if (first) index.current_session = first;
++    }
++  }
++  await writeFile(indexPath, JSON.stringify(index, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
++  return { stats, warnings };
++}
++
++/* --------------------------------------------------------------------------
++ * Import
++ * ------------------------------------------------------------------------ */
++export async function importMemoryArchive(services: any, input: Buffer | Uint8Array, options: { now?: Date } = {}) {
++  let archive: ParsedArchive;
++  try {
++    archive = await readMemoryArchive(input);
++  } catch (error) {
++    if (error instanceof MemoryArchiveError) throw error;
++    throw new MemoryArchiveError((error as Error)?.message || "记忆库文件无效", 400);
++  }
++  let archiveIndex: any;
++  try {
++    archiveIndex = validateArchiveIndex(archive.dataFiles);
++  } catch (error) {
++    if (error instanceof MemoryArchiveError) throw error;
++    throw new MemoryArchiveError((error as Error)?.message || "记忆库文件无效", 400);
++  }
++  const admin = services?.memoryAdmin;
++  if (!admin || typeof admin.restore !== "function" || !admin.root)
++    throw new MemoryArchiveError("记忆备份服务不可用", 500);
++  const logger = services?.logger;
++  const root = resolve(admin.root);
++  const projectRoot = resolve(admin.projectRoot ?? services?.sessions?.root ?? ".");
++  const backupRoot = resolve(admin.backupRoot ?? join(projectRoot, "backups", "memory"));
++  const now = options.now instanceof Date && Number.isFinite(options.now.getTime()) ? options.now : new Date();
++  const warnings = normalizeWarnings(archive.bridge.warnings);
++  const whalechatValue = archive.bridge && Object.hasOwn(archive.bridge, "whalechat")
++    ? archive.bridge.whalechat
++    : undefined;
++  if (whalechatValue !== undefined) {
++    let whalechat: ArchiveWhalechat;
++    try {
++      whalechat = parseWhalechat(whalechatValue, archive.dataFiles);
++    } catch (error) {
++      if (error instanceof MemoryArchiveError) throw error;
++      throw new MemoryArchiveError((error as Error)?.message || "记忆库文件的人格元数据无效", 400);
++    }
++    if (
++      !services?.modelConfig ||
++      typeof services.modelConfig.replacePersonasForImport !== "function" ||
++      typeof services.modelConfig.rollbackPersonasForImport !== "function"
++    )
++      throw new MemoryArchiveError("当前版本不支持恢复人格配置", 500);
++    let backup: { backupId: string; folder: string; manifest: ArchiveManifest };
++    try {
++      backup = await installDataToBackup({ backupRoot, dataFiles: archive.dataFiles, createdAt: now });
++    } catch (error) {
++      if (error instanceof MemoryArchiveError) throw error;
++      throw new MemoryArchiveError((error as Error)?.message || "安装记忆备份失败", 500);
++    }
++    const memoryRootRel = relative(projectRoot, root).split(sep).join("/");
++    const personas: Record<string, { name: string; model: string | null; permission: string; file: string }> = {};
++    for (const persona of whalechat.persona) {
++      personas[persona.id] = {
++        name: persona.name,
++        model: persona.model,
++        permission: persona.permission,
++        file: memoryRootRel && memoryRootRel !== "."
++          ? `${memoryRootRel}/personas/${persona.id}.md`
++          : `personas/${persona.id}.md`,
++      };
++    }
++    const warningsOut = [...warnings];
++    const currentSession = liveSessionId(archiveIndex, archiveIndex.current_session);
++    const counts = archiveCounts(archive.bridge, archiveIndex, archive.dataFiles);
++    let previous: any = null;
++    let configReplaced = false;
++    try {
++      const replaced = await services.modelConfig.replacePersonasForImport({
++        personas,
++        activePersona: whalechat.activePersona,
++        ...(whalechat.webPermission !== undefined ? { webPermission: whalechat.webPermission } : {}),
++      });
++      previous = replaced?.previous ?? null;
++      configReplaced = true;
++      if (Array.isArray(replaced?.warnings)) warningsOut.push(...replaced.warnings);
++      await admin.restore({ id: backup.backupId });
++    } catch (error) {
++      if (configReplaced && previous) {
++        try {
++          await services.modelConfig.rollbackPersonasForImport(previous);
++        } catch (rollbackError) {
++          try { logger?.error?.("记忆库导入的人格配置回滚失败", { error: rollbackError }); } catch { /* ignore */ }
++          await removeBackupFolder(backupRoot, backup.backupId, logger);
++          throw new MemoryArchiveError("记忆恢复失败，且人格配置回滚未完成，请检查 config/config.json", 500);
++        }
++      }
++      await removeBackupFolder(backupRoot, backup.backupId, logger);
++      throw error;
++    }
++    return {
++      ok: true,
++      mode: "restore",
++      restored: true,
++      backupId: backup.backupId,
++      personasRestored: true,
++      activePersona: whalechat.activePersona,
++      currentSession,
++      counts,
++      warnings: warningsOut.slice(0, WARNINGS_LIMIT),
++    };
++  }
++  const build = async () => {
++    let temp: string | null = null;
++    try {
++      await ensureDirectoryChain(backupRoot, true);
++      temp = join(backupRoot, `.pending-${randomUUID()}`);
++      await mkdir(temp, { mode: 0o700 });
++      const dataDir = join(temp, "data");
++      await copyRegularTree(root, dataDir);
++      const merged = await mergeIntoTree({
++        dataDir,
++        archiveIndex,
++        archiveDataFiles: archive.dataFiles,
++        now,
++      });
++      const published = await publishBackupDirectory({ backupRoot, temp, dataDir, createdAt: now });
++      return { ...published, stats: merged.stats, warnings: merged.warnings };
++    } catch (error) {
++      if (temp) await cleanupTempDir(temp, backupRoot, logger);
++      throw error;
++    }
++  };
++  let built: Awaited<ReturnType<typeof build>>;
++  try {
++    built = await (services?.memory && typeof services.memory.serial === "function"
++      ? services.memory.serial(build)
++      : build());
++  } catch (error) {
++    if (error instanceof MemoryArchiveError) throw error;
++    throw new MemoryArchiveError((error as Error)?.message || "合并记忆库文件失败", 500);
++  }
++  try {
++    await admin.restore({ id: built.backupId });
++  } catch (error) {
++    await removeBackupFolder(backupRoot, built.backupId, logger);
++    throw error;
++  }
++  return {
++    ok: true,
++    mode: "merge",
++    restored: true,
++    backupId: built.backupId,
++    stats: built.stats,
++    warnings: [...warnings, ...built.warnings].slice(0, WARNINGS_LIMIT),
++  };
++}
++
++export { cleanFactLines, manifestForDataFiles, factsFileText };
+diff --git a/core/model-config.ts b/core/model-config.ts
+index 4d72645..32b290a 100644
+--- a/core/model-config.ts
++++ b/core/model-config.ts
+@@ -7,8 +7,8 @@ import type { Diagnostics } from "./diagnostics.ts";
+ import { createHash, randomUUID } from "node:crypto";
+ import { timezone } from "./time.ts";
+ import { readFileSync } from "node:fs";
+-import { readFile, writeFile, rename, unlink, mkdir } from "node:fs/promises";
+-import { join, resolve, dirname } from "node:path";
++import { readFile, writeFile, rename, unlink, mkdir, realpath } from "node:fs/promises";
++import { join, resolve, dirname, relative, isAbsolute } from "node:path";
+ import { isDeepStrictEqual } from "node:util";
+ import type { Logger } from "./logger.ts";
+ import { proxyURL, timeoutSeconds, withModelResponse } from "./model-http.ts";
+@@ -84,6 +84,11 @@ export class ModelConfigError extends Error {
+   }
+ }
+ const hash = (raw: string) => createHash("sha256").update(raw).digest("hex");
++function pathInside(base: string, candidate: string, allowEqual = false) {
++  const rel = relative(base, candidate);
++  if (isAbsolute(rel) || rel.startsWith("..")) return false;
++  return allowEqual || rel !== "";
++}
+ // Internal binding to the tested route. Never include the digest in browser/plugin snapshots.
+ function cacheConnectionKey(provider: ProviderConfig, model: ModelDefinition) {
+   return hash(JSON.stringify([provider.id, provider.protocol, provider.base_url.replace(/\/+$/, ""),
+@@ -907,6 +912,229 @@ export class ModelConfig {
+     this.queue = task.catch(() => {});
+     return task;
+   }
++  deletePersona(input: any) {
++    const task = this.queue.then(async () => {
++      this.snapshot();
++      const raw = await readFile(this.file, "utf8");
++      const expected = input?.configRevision;
++      const conflict = () =>
++        new ModelConfigError(
++          "配置或人格已在其他窗口修改，请重新读取后编辑",
++          409,
++        );
++      if (expected !== this.revision || hash(raw) !== expected)
++        throw conflict();
++      const personaId = validId(input?.id) ? input.id : null;
++      const disk = parseConfig(raw);
++      disk.providers = structuredClone(this.source.providers);
++      disk.models = structuredClone(this.source.models);
++      disk.model_bindings = { ...this.source.bindings };
++      disk.personas = structuredClone(this.source.personas);
++      if (!personaId || !Object.hasOwn(disk.personas, personaId))
++        throw new ModelConfigError("人格不存在");
++      const removed = disk.personas[personaId];
++      const remainingIds = Object.keys(disk.personas).filter(
++        (key) => key !== personaId,
++      );
++      if (!remainingIds.length)
++        throw new ModelConfigError("至少保留一个人格");
++      const previousActivePersona =
++        typeof disk.channels?.web?.persona === "string"
++          ? disk.channels.web.persona
++          : null;
++      const wasActive = previousActivePersona === personaId;
++      delete disk.personas[personaId];
++      let switchedTo: string | null = null;
++      if (wasActive) {
++        switchedTo = remainingIds[0];
++        disk.channels ??= {};
++        disk.channels.web ??= {};
++        disk.channels.web.persona = switchedTo;
++      }
++      await this.persist(disk, expected, "人格已删除");
++      await this.removePersonaPrompt(personaId, removed, {
++        memoryRoot: disk.memory?.root,
++        remaining: disk.personas,
++      });
++      this.logger.info("人格删除完成", {
++        persona: personaId,
++        active: wasActive,
++        ...(switchedTo ? { switchedTo } : {}),
++      });
++      const config = this.snapshot();
++      return {
++        config,
++        deleted: {
++          id: personaId,
++          name: typeof removed?.name === "string" && removed.name.trim()
++            ? removed.name.trim()
++            : personaId,
++        },
++        activePersona: config.activePersona ?? null,
++        previousActivePersona,
++        switchedTo,
++      };
++    });
++    this.queue = task.catch(() => {});
++    return task;
++  }
++  private async removePersonaPrompt(
++    personaId: string,
++    persona: any,
++    options: { memoryRoot?: unknown; remaining: Record<string, any> },
++  ) {
++    const file = persona?.file;
++    if (typeof file !== "string" || !file.trim() || file.includes("\0")) {
++      this.logger.warn("人格提示词路径无效，未删除文件", { persona: personaId });
++      return;
++    }
++    const root = resolve(dirname(this.file), "..");
++    const memoryRoot =
++      typeof options.memoryRoot === "string" && options.memoryRoot.trim()
++        ? options.memoryRoot
++        : "memory";
++    const allowed = resolve(root, memoryRoot, "personas");
++    const target = resolve(root, file);
++    if (!pathInside(allowed, target)) {
++      this.logger.warn("人格提示词文件不在记忆人格目录内，已保留", {
++        persona: personaId,
++        file,
++      });
++      return;
++    }
++    const shared = Object.entries(options.remaining ?? {}).some(
++      ([, other]: [string, any]) =>
++        typeof other?.file === "string" &&
++        resolve(root, other.file) === target,
++    );
++    if (shared) {
++      this.logger.warn("人格提示词文件仍被其他人格引用，已保留", {
++        persona: personaId,
++        file,
++      });
++      return;
++    }
++    try {
++      const realRoot = await realpath(root);
++      const realAllowed = await realpath(allowed);
++      if (!pathInside(realRoot, realAllowed)) {
++        this.logger.warn("人格提示词目录不在工作空间内，已保留", {
++          persona: personaId,
++          file,
++        });
++        return;
++      }
++      const realDirectory = await realpath(dirname(target));
++      if (!pathInside(realAllowed, realDirectory, true)) {
++        this.logger.warn("人格提示词路径经过链接越出人格目录，已保留", {
++          persona: personaId,
++          file,
++        });
++        return;
++      }
++      await unlink(target);
++    } catch (error: any) {
++      if (error?.code === "ENOENT") return;
++      this.logger.warn("删除人格提示词文件失败，配置已删除", {
++        persona: personaId,
++        file,
++        code: error?.code,
++      });
++    }
++  }
++  replacePersonasForImport(input: {
++    personas: Record<string, { name: string; model: string | null; permission?: string; file: string }>;
++    activePersona: string;
++    webPermission?: string;
++  }) {
++    const task = this.queue.then(async () => {
++      this.snapshot();
++      const expected = this.revision;
++      const raw = await readFile(this.file, "utf8");
++      if (hash(raw) !== expected)
++        throw new ModelConfigError("配置已被其他窗口或外部编辑修改，请刷新后重试", 409);
++      const disk = parseConfig(raw);
++      const previous = {
++        personas: structuredClone(disk.personas ?? {}),
++        channels: structuredClone(disk.channels ?? null),
++        hasChannels: Object.hasOwn(disk, "channels"),
++      };
++      const next = structuredClone(disk);
++      const personas: Record<string, any> = {};
++      const warnings: string[] = [];
++      const inputPersonas = input?.personas;
++      if (!object(inputPersonas)) throw new ModelConfigError("人格配置无效");
++      for (const [personaId, rawPersona] of Object.entries(inputPersonas)) {
++        if (!validId(personaId)) throw new ModelConfigError("人格 ID 无效");
++        if (!object(rawPersona)) throw new ModelConfigError("人格配置项无效");
++        if (typeof rawPersona.name !== "string" || !rawPersona.name.trim() ||
++            rawPersona.name.length > 100 || /[\u0000-\u001f]/.test(rawPersona.name))
++          throw new ModelConfigError("人格名称不能为空、包含控制字符或超过 100 字符");
++        const name = rawPersona.name.trim();
++        const permission = rawPersona.permission ?? "ask";
++        if (!["ask", "full", "off"].includes(permission))
++          throw new ModelConfigError("人格权限无效");
++        if (typeof rawPersona.file !== "string" || !rawPersona.file.trim() ||
++            rawPersona.file.length > 1024 || /[\u0000-\u001f]/.test(rawPersona.file))
++          throw new ModelConfigError("人格文件路径无效");
++        let model = rawPersona.model ?? null;
++        if (model !== null) {
++          if (typeof model !== "string") throw new ModelConfigError("人格模型无效");
++          try {
++            resolveModel({ models: this.source.models, providers: this.source.providers }, model);
++          } catch {
++            warnings.push(`人格 ${personaId} 的模型 ${model} 不可用，已改用工作空间对话模型`);
++            model = null;
++          }
++        }
++        personas[personaId] = { name, model, permission, file: rawPersona.file };
++      }
++      const activePersona = input?.activePersona;
++      if (typeof activePersona !== "string" || !Object.hasOwn(personas, activePersona))
++        throw new ModelConfigError("当前人格必须选择已存在的人格");
++      if (input.webPermission !== undefined && !["off", "ask", "full"].includes(input.webPermission))
++        throw new ModelConfigError("网页权限设置无效");
++      next.personas = personas;
++      next.channels ??= {};
++      next.channels.web ??= {};
++      next.channels.web.persona = activePersona;
++      if (input.webPermission !== undefined) next.channels.web.permission = input.webPermission;
++      const config = await this.persist(next, expected, "人格已从记忆库文件恢复");
++      if (input.webPermission !== undefined) {
++        this.config.channels ??= {};
++        this.config.channels.web ??= {};
++        this.config.channels.web.permission = input.webPermission;
++      }
++      return { config, previous, warnings };
++    });
++    this.queue = task.catch(() => {});
++    return task;
++  }
++  rollbackPersonasForImport(previous: any) {
++    if (!object(previous)) return Promise.reject(new ModelConfigError("缺少人格配置回滚快照"));
++    const task = this.queue.then(async () => {
++      this.snapshot();
++      const expected = this.revision;
++      const raw = await readFile(this.file, "utf8");
++      if (hash(raw) !== expected)
++        throw new ModelConfigError("配置已被其他窗口或外部编辑修改，请刷新后重试", 409);
++      const disk = parseConfig(raw);
++      const next = structuredClone(disk);
++      next.personas = structuredClone(previous.personas ?? {});
++      if (previous.hasChannels) next.channels = structuredClone(previous.channels ?? {});
++      else delete next.channels;
++      const config = await this.persist(next, expected, "人格配置已回滚");
++      if (this.config.channels?.web) {
++        const previousWeb = previous.hasChannels && object(previous.channels?.web) ? previous.channels.web : null;
++        if (previousWeb && Object.hasOwn(previousWeb, "permission"))
++          this.config.channels.web.permission = previousWeb.permission;
++        else delete this.config.channels.web.permission;
++      }
++      return config;
++    });
++    this.queue = task.catch(() => {});
++    return task;
++  }
+   private async write(input: any) {
+     const expectedRevision = input?.revision;
+     const raw = await readFile(this.file, "utf8");
+diff --git a/core/plugin-api.ts b/core/plugin-api.ts
+index b8b8ced..c60a30b 100644
+--- a/core/plugin-api.ts
++++ b/core/plugin-api.ts
+@@ -199,7 +199,7 @@ export type SessionContextInput = Readonly<{
+ export type SessionContextProvider = (input: SessionContextInput) =>
+   string | null | undefined | Promise<string | null | undefined>;
+ export interface ContextPolicy {
+-  /** Enables future automatic diary generation; disabling keeps valid saved diaries in history. */
++  /** Enables future automatic diary generation (on without an explicit choice); disabling keeps valid saved diaries in history. */
+   diary_enabled?: boolean;
+   /** One smaller retry when the service reports output truncation and the session budget allows it. Off by default. */
+   diary_retry_on_length?: boolean;
+diff --git a/core/plugin-process.ts b/core/plugin-process.ts
+index 53120d0..a04d7be 100644
+--- a/core/plugin-process.ts
++++ b/core/plugin-process.ts
+@@ -23,6 +23,7 @@ export class PluginProcess {
+   private child: ChildProcess;
+   private peer: PluginRPC;
+   private lastPulse = 0;
++  private graceDeadline = 0;
+   private closing?: Promise<void>;
+   private dead = false;
+   private faulted = false;
+@@ -50,10 +51,14 @@ export class PluginProcess {
+       if (message.type === "ready") {
+         // start() covers process creation. Monitor from worker readiness, before plugin import.
+         this.lastPulse = performance.now();
++        this.graceDeadline = 0;
+         if (!this.watchdog) this.checkHeartbeat();
+         prepared();
+       }
+-      else if (message.type === "pulse") this.lastPulse = performance.now();
++      else if (message.type === "pulse") {
++        this.lastPulse = performance.now();
++        this.graceDeadline = 0;
++      }
+       else if (message.type === "fatal") this.fault(Error(message.error));
+       else { try { this.peer.receive(message); } catch (error: any) { this.fault(error); } }
+     });
+@@ -79,10 +84,27 @@ export class PluginProcess {
+   get pid() { return this.child.pid; }
+   private checkHeartbeat() {
+     if (this.closing || this.faulted || this.dead) return;
+-    const remaining = this.options.heartbeatTimeoutMs - (performance.now() - this.lastPulse);
+-    if (remaining <= 0) return this.fault(Error("插件执行无响应，已切割"));
++    const now = performance.now();
++    const remaining = this.options.heartbeatTimeoutMs - (now - this.lastPulse);
++    if (remaining <= 0) {
++      // A paused host (for example an Android app frozen in the background) resumes
++      // with its timers overdue but the worker's queued pulses still unread. Give the
++      // event loop one short grace interval before cutting the plugin process.
++      if (this.graceDeadline === 0) {
++        this.graceDeadline = now + Math.min(1000, Math.max(200, Math.floor(this.options.heartbeatTimeoutMs / 5)));
++        this.armWatchdog(this.graceDeadline - now);
++        return;
++      }
++      if (now >= this.graceDeadline) return this.fault(Error("插件执行无响应，已切割"));
++      this.armWatchdog(this.graceDeadline - now);
++      return;
++    }
++    this.graceDeadline = 0;
+     // A pulse only advances the deadline. Re-arm once the old deadline is reached.
+-    this.watchdog = setTimeout(() => this.checkHeartbeat(), Math.ceil(remaining)).unref();
++    this.armWatchdog(remaining);
++  }
++  private armWatchdog(delay: number) {
++    this.watchdog = setTimeout(() => this.checkHeartbeat(), Math.max(1, Math.ceil(delay))).unref();
+   }
+   private fault(error: Error) {
+     if (this.faulted || this.closing) return;
+diff --git a/core/plugin-remove.ts b/core/plugin-remove.ts
+new file mode 100644
+index 0000000..e4bfd9b
+--- /dev/null
++++ b/core/plugin-remove.ts
+@@ -0,0 +1,113 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 本地插件卸载：只能删除 plugins/<id> 下的本地插件程序目录；
++ * 记录到 config/removed-plugins.json，避免 app 更新合并时把已卸载的内置插件放回来。
++ */
++import { lstat, mkdir, readFile, rm } from "node:fs/promises";
++import { dirname, join, resolve, sep } from "node:path";
++import { parse } from "yaml";
++import { atomic } from "./memory.ts";
++import { validPluginId } from "./plugin-state.ts";
++
++type Logger = {
++  info?: (message: string, extra?: unknown) => void;
++  warn?: (message: string, extra?: unknown) => void;
++};
++
++export const REMOVED_PLUGINS_PATH = "config/removed-plugins.json";
++
++function failure(message: string, status = 400) {
++  return Object.assign(Error(message), { status });
++}
++
++function pluginDirectory(root: string, id: string): string {
++  const base = resolve(root, "plugins");
++  const parts = id.split("/");
++  const target = resolve(base, ...parts.flatMap((part, index) => index === 0 ? [part] : ["sub", part]));
++  if (!target.startsWith(base + sep)) throw failure("插件目录无效。");
++  return target;
++}
++
++/** 读取 config/removed-plugins.json 的 ids（去重、排序）；损坏时拒绝继续以免丢失记录。 */
++export async function readRemovedPlugins(root: string): Promise<string[]> {
++  const file = resolve(root, REMOVED_PLUGINS_PATH);
++  let text: string;
++  try {
++    text = await readFile(file, "utf8");
++  } catch (error: any) {
++    if (error?.code === "ENOENT") return [];
++    throw error;
++  }
++  let data: any;
++  try {
++    data = JSON.parse(text.replace(/^\uFEFF/, ""));
++  } catch {
++    throw failure("已卸载插件记录 config/removed-plugins.json 损坏，请修复后重试。", 409);
++  }
++  if (data?.version !== 1 || !Array.isArray(data.ids) || !data.ids.every(validPluginId))
++    throw failure("已卸载插件记录 config/removed-plugins.json 损坏，请修复后重试。", 409);
++  return [...new Set(data.ids as string[])].sort();
++}
++
++async function writeRemovedPlugins(root: string, ids: string[]): Promise<void> {
++  const file = resolve(root, REMOVED_PLUGINS_PATH);
++  await mkdir(dirname(file), { recursive: true });
++  await atomic(file, JSON.stringify({ version: 1, ids: [...new Set(ids)].sort() }, null, 2));
++}
++
++/**
++ * 卸载本地插件：校验 → 停用并停止 → 删除 plugins/<id> → 写入 removed-plugins.json。
++ * 任何失败都抛出带 status 的错误；删除目录前不改变插件程序文件。
++ */
++export async function removeLocalPlugin(root: string, runtime: any, id: unknown, logger: Logger = {}): Promise<void> {
++  if (!validPluginId(id)) throw failure("插件 ID 无效。");
++  const directory = pluginDirectory(root, id);
++  const record = runtime?.records?.get?.(id);
++  if (record?.manifest?.builtin) throw failure("内置插件不可卸载。", 403);
++
++  let info;
++  try {
++    info = await lstat(directory);
++  } catch (error: any) {
++    if (error?.code === "ENOENT") throw failure("插件不存在或已被卸载。", 404);
++    throw failure("无法检查插件目录：" + (error?.message ?? "未知错误"));
++  }
++  if (info.isSymbolicLink() || !info.isDirectory()) throw failure("插件目录无效，拒绝卸载。");
++
++  let manifest: any = null;
++  try {
++    manifest = parse(await readFile(join(directory, "plugin.yaml"), "utf8"));
++  } catch (error: any) {
++    if (error?.code !== "ENOENT") logger.warn?.("读取本地插件清单失败，继续卸载", { id, error });
++  }
++  if (manifest?.builtin === true) throw failure("内置插件不可卸载。", 403);
++
++  const task = async () => {
++    await runtime.pluginState.load();
++    await runtime.pluginState.setEnabled(id, false);
++    try {
++      if (runtime.records.has(id)) await runtime.stop(id);
++    } catch (error: any) {
++      await runtime.pluginState.setEnabled(id, true).catch(() => {});
++      throw failure("停止插件失败：" + (error?.message ?? "未知错误"));
++    }
++    const previous = await readRemovedPlugins(root);
++    await writeRemovedPlugins(root, [...previous, id]);
++    try {
++      await rm(directory, { recursive: true, force: true, maxRetries: 3 });
++    } catch (error: any) {
++      // 目录还在：恢复启用状态与已卸载记录，让下一次扫描仍能看到这个插件。
++      await writeRemovedPlugins(root, previous).catch(() => {});
++      await runtime.pluginState.setEnabled(id, true).catch(() => {});
++      throw failure("删除插件目录失败：" + (error?.message ?? "未知错误"));
++    }
++    for (const key of [...runtime.records.keys()])
++      if (key === id || key.startsWith(id + "/")) runtime.records.delete(key);
++    logger.info?.("本地插件已卸载", { id });
++  };
++
++  if (typeof runtime?.managePackages === "function") return runtime.managePackages(task);
++  return task();
++}
+diff --git a/core/plugin-worker.ts b/core/plugin-worker.ts
+index c7fdd88..f734fa1 100644
+--- a/core/plugin-worker.ts
++++ b/core/plugin-worker.ts
+@@ -82,7 +82,9 @@ peer.bind("entry", {
+         try { return await tool.run(...args); }
+         catch (error) {
+           const safe = mode !== "register" || args[1]?.transientContext ? Error("临时工具执行异常；原始错误未记录，请核对插件回执") : error;
+-          if (!remote.signal.aborted) setImmediate(() => fault(safe));
++          // A tool's ordinary rejection is a tool result (RPC error/structured failure),
++          // not a plugin-process fault. The host turns it into {ok:false} for the model.
++          // Only uncaught process errors, heartbeat/call timeouts and protocol failures fault.
+           throw safe;
+         }
+       } });
+diff --git a/core/session-context.ts b/core/session-context.ts
+index c9bd69d..eef3b99 100644
+--- a/core/session-context.ts
++++ b/core/session-context.ts
+@@ -5,7 +5,7 @@
+ import { modelUsageDetails } from "./model-usage.ts";
+ import { isContextHistoryRow } from "./session-background.ts";
+ export type ContextPolicy = {
+-  /** Automatic creation only; existing valid diaries remain part of history when disabled. */
++  /** Automatic creation only; existing valid diaries remain part of history when disabled. Defaults on without an explicit choice. */
+   diary_enabled?: boolean;
+   /** Opt in per session to one smaller, budgeted retry after an explicit output truncation. */
+   diary_retry_on_length?: boolean;
+@@ -22,13 +22,41 @@ export type ContextPolicy = {
+   include_summary: boolean;
+   history_scope: "persona" | "session";
+ };
++const LEGACY_CONTEXT_KEYS = ["recent_lines", "budget_tokens", "include_summary", "long_term_enabled",
++  "short_term_days", "short_term_min_messages"] as const;
++/** Marks the one-time migration that turns an old default-off config into the new default-on value. */
++export const DIARY_DEFAULT_MIGRATION_KEY = "diary_default_v2";
++function legacyContext(value: any) {
++  return LEGACY_CONTEXT_KEYS.some(key => value?.[key] !== undefined);
++}
++/**
++ * Migrate an existing config once. Explicit memory_mode/legacy shapes keep their
++ * semantics; only an old default-off (or absent) memory setting turns diary on.
++ */
++export function migrateDiaryDefault(config: any): boolean {
++  if (!config || typeof config !== "object" || Array.isArray(config)) return false;
++  const existing = config.memory;
++  if (existing && typeof existing === "object" && !Array.isArray(existing) &&
++      existing[DIARY_DEFAULT_MIGRATION_KEY] === true) return false;
++  const memory = existing && typeof existing === "object" && !Array.isArray(existing)
++    ? existing : (config.memory = {});
++  if (memory.memory_mode === undefined) {
++    if (memory.diary_enabled === undefined) {
++      if (!legacyContext(memory)) memory.diary_enabled = true;
++    } else if (memory.diary_enabled === false) {
++      memory.diary_enabled = true;
++    }
++  }
++  memory[DIARY_DEFAULT_MIGRATION_KEY] = true;
++  return true;
++}
+ export function contextPolicy(config: any, saved: any = {}): ContextPolicy {
+-  const legacy = (value: any) => ["recent_lines", "budget_tokens", "include_summary", "long_term_enabled",
+-    "short_term_days", "short_term_min_messages"].some(key => value[key] !== undefined);
++  config = config && typeof config === "object" ? config : {};
++  saved = saved && typeof saved === "object" ? saved : {};
+   const selected = (value: any) => value.diary_enabled !== undefined
+     ? (value.diary_enabled ? "diary" : "full")
+-    : value.memory_mode ?? (legacy(value) ? "legacy" : undefined);
+-  const mode = selected(saved) ?? selected(config) ?? "full";
++    : value.memory_mode ?? (legacyContext(value) ? "legacy" : undefined);
++  const mode = selected(saved) ?? selected(config) ?? "diary";
+   return {
+     memory_mode: mode,
+     // Keep legacy round trips intact. Only a session's explicit opt-in permits an extra request.
+diff --git a/core/session.ts b/core/session.ts
+index fceb7db..1f9168c 100644
+--- a/core/session.ts
++++ b/core/session.ts
+@@ -42,6 +42,7 @@ import {
+   requestUsage,
+   memoryWindow,
+ } from "./session-context.ts";
++import { deepThinkingLevel, withDeepThinking, isWebSearchTool } from "./chat-hooks.ts";
+ /** 本轮图片总量上下限：超过 soft 降 detail，超过 total 直接拒。 */
+ const IMAGE_LIMITS = Object.freeze({ softBytes: 8 * 1024 * 1024, totalBytes: 16 * 1024 * 1024 });
+ const FACT_WRITE_TOOLS = new Set(["remember_fact", "edit_facts"]);
+@@ -247,8 +248,11 @@ export class Sessions {
+     const selected = policy.history_enabled ? (diaryApplied ? diary.remaining : short.remaining) : [];
+     const source = route?.origin ?? { channel: route?.channel ?? "web" };
+     const zone = route?.timezone ?? timezone(this.config.timezone);
+-    const toolList = (route?.permission ?? this.config.channels.web.permission ?? p.permission) === "off"
++    let toolList = (route?.permission ?? this.config.channels.web.permission ?? p.permission) === "off"
+       ? [] : this.services.tools?.list?.() ?? [];
++    if (route?.webSearch === false && toolList.length)
++      toolList = toolList.filter((item: any) =>
++        !isWebSearchTool(this.services.tools?.entries?.get(item.function.name), item.function.name));
+     const reference = this.historyFormat(p, toolList, legacy, selected);
+     const entries = historyEntries(selected, reference);
+     const facts = policy.include_facts ? [...new Set<string>(await this.services.memory.readFacts())].slice(-(this.config.memory.facts_max_lines ?? 100)) : [];
+@@ -534,6 +538,13 @@ export class Sessions {
+       };
+       signal.throwIfAborted();
+       const p = await persona(this.root, this.config, channel.persona);
++      // Per-turn only: never write back to persona/provider config. Auxiliary and
++      // transient/isolated/task runs keep their original provider parameters.
++      const deepLevel = !transient && !isolated && !task &&
++        this.services.pluginActive?.("deep-thinking") === true
++        ? deepThinkingLevel(p.provider, route?.deepThinking)
++        : undefined;
++      const chatProvider = withDeepThinking(p.provider, deepLevel);
+       const contextScope = isolated ? "isolated" as const : task ? "task" as const : undefined;
+       this.identities.set(id, { persona_id: p.id, persona_name: p.name, persona_revision: p.revision, timezone: zone });
+       const policy = contextPolicy(this.config.memory, meta?.context);
+@@ -690,7 +701,10 @@ export class Sessions {
+         session.allowedTools = Object.freeze([...toolScope.entries.keys()]);
+       }
+       const allowed: Map<string, any> | undefined = toolScope?.entries;
+-      const toolList = session.permission === "off" ? [] : tools.list().filter((item: any) => !allowed || allowed.has(item.function.name));
++      let toolList = session.permission === "off" ? [] : tools.list().filter((item: any) => !allowed || allowed.has(item.function.name));
++      if (route?.webSearch === false && toolList.length)
++        toolList = toolList.filter((item: any) =>
++          !isWebSearchTool(tools.entries?.get(item.function.name), item.function.name));
+       let historyReference = this.historyFormat(p, toolList, legacy, selected);
+       let recent = historyEntries(selected, historyReference);
+       // A time window can contain many messages. Count once and slice once, not N full serializations.
+@@ -944,7 +958,7 @@ export class Sessions {
+         let reply;
+         try {
+           reply = await llm.chat({
+-            provider: activeTools.length ? glmToolProvider(p.provider) : p.provider, messages, tools: activeTools,
++            provider: activeTools.length ? glmToolProvider(chatProvider) : chatProvider, messages, tools: activeTools,
+             onChunk: channelPictures.length ? undefined : stream?.push ?? onChunk, signal: requestSignal,
+             ...(layout === "claude" && frame.volatileStart !== undefined ? { cacheVolatileStart: frame.volatileStart } : {}),
+             ...(showReasoning && route?.onReasoning && {
+@@ -1070,6 +1084,14 @@ export class Sessions {
+               status: "skipped", result });
+             await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
+               tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
++          } else if (route?.webSearch === false && isWebSearchTool(tools.entries?.get(call.name), call.name)) {
++            // Defense in depth: a model may still emit a call for a tool it was not offered.
++            result = { ok: false, executed: false, reason: "web_search_disabled",
++              result: "未执行：用户已关闭当前对话的联网搜索。" };
++            diagnostics?.event("tool.end", { tool_call_id: call.id, name: call.name, arguments: call.arguments,
++              status: "skipped", result });
++            await execution?.write("tool_skipped", { round: turn.round, ...(!turn.transient && { tool_call_id: call.id }),
++              tool: turn.transient && !toolOrigin ? "[未注册工具]" : call.name, reason: result.reason });
+           } else try {
+             if (allowed && (!offeredNames.has(call.name) || !allowed.has(call.name) || tools.entries?.get(call.name) !== allowed.get(call.name)))
+               throw Error("工具不在本次隔离任务允许的范围内，或已被停用/重载");
+diff --git a/core/themes.ts b/core/themes.ts
+new file mode 100644
+index 0000000..06d1d2d
+--- /dev/null
++++ b/core/themes.ts
+@@ -0,0 +1,423 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 主题插件：发现已启用的 WhaleLife 插件目录下的 theme/theme.json，
++ * 持久化当前主题，并只在该插件处于 active 时提供其主题目录内的静态资源。
++ */
++import { lstat, mkdir, open, readFile, realpath } from "node:fs/promises";
++import { extname, join, resolve, sep } from "node:path";
++import { atomic } from "./memory.ts";
++import { validPluginId } from "./plugin-state.ts";
++
++const MAX_MANIFEST_BYTES = 64 * 1024;
++const MAX_CONFIG_BYTES = 64 * 1024;
++const DEFAULT_THEME_ID = "default";
++const THEME_DIR = "theme";
++const MANIFEST_FILE = "theme.json";
++const CONFIG_FILE = join("config", "theme.json");
++
++const DEFAULT_THEME = Object.freeze({
++  id: DEFAULT_THEME_ID,
++  name: "虎鲸 Orca",
++  builtin: true,
++  mode: "light",
++});
++
++const CONTENT_TYPES: Readonly<Record<string, string>> = Object.freeze({
++  ".css": "text/css; charset=utf-8",
++  ".js": "text/javascript; charset=utf-8",
++  ".json": "application/json; charset=utf-8",
++  ".svg": "image/svg+xml",
++  ".png": "image/png",
++  ".jpg": "image/jpeg",
++  ".jpeg": "image/jpeg",
++  ".webp": "image/webp",
++  ".gif": "image/gif",
++  ".ico": "image/x-icon",
++  ".woff": "font/woff",
++  ".woff2": "font/woff2",
++  ".ttf": "font/ttf",
++});
++
++type LoggerLike = { warn?: (message: string, extra?: unknown) => void };
++
++type ThemeManifest = {
++  name: string;
++  version?: string;
++  description?: string;
++  author?: string;
++  mode: "light" | "dark";
++  css?: string;
++  js?: string;
++  preview?: string;
++  vars?: Record<string, unknown>;
++  chrome?: Record<string, unknown>;
++};
++
++type ThemeItem = {
++  id: string;
++  name: string;
++  pluginId?: string;
++  builtin?: boolean;
++  mode: string;
++  version?: string;
++  description?: string;
++  author?: string;
++  cssUrl?: string;
++  jsUrl?: string;
++  previewUrl?: string;
++  vars?: Record<string, unknown>;
++  chrome?: Record<string, unknown>;
++};
++
++class UnsafeThemePathError extends Error {}
++
++function httpError(status: number, message: string) {
++  return Object.assign(Error(message), { status });
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return !!value && typeof value === "object" && !Array.isArray(value);
++}
++
++/** 主题内相对路径：只允许普通文件名/子目录，拒绝绝对路径、穿越、控制符与 URL 特殊字符。 */
++function themeRelativePath(value: unknown): string | undefined {
++  if (typeof value !== "string" || !value || value.length > 512) return undefined;
++  if (value.includes("\\") || value.includes("\0")) return undefined;
++  const parts = value.split("/");
++  if (!parts.every((part) =>
++    !!part && part !== "." && part !== ".." && /^[A-Za-z0-9._-]+$/.test(part))) return undefined;
++  return parts.join("/");
++}
++
++function decodeAssetPath(raw: string): string | undefined {
++  if (!raw || raw.length > 1024) return undefined;
++  let decoded: string;
++  try {
++    decoded = decodeURIComponent(raw);
++  } catch {
++    return undefined;
++  }
++  return themeRelativePath(decoded);
++}
++
++function parseManifest(text: string): ThemeManifest {
++  let data: unknown;
++  try {
++    data = JSON.parse(text.replace(/^\uFEFF/, ""));
++  } catch {
++    throw Error("不是有效的 JSON");
++  }
++  if (!isRecord(data)) throw Error("清单必须是对象");
++  if (typeof data.name !== "string" || !data.name.trim() || data.name.length > 120)
++    throw Error("name 必须是非空字符串");
++  const manifest: ThemeManifest = {
++    name: data.name.trim(),
++    mode: "light",
++  };
++  for (const key of ["version", "description", "author"] as const) {
++    const value = data[key];
++    if (value === undefined) continue;
++    if (typeof value !== "string" || value.length > 4000)
++      throw Error(key + " 必须是字符串");
++    manifest[key] = value;
++  }
++  if (data.mode !== undefined) {
++    if (data.mode !== "light" && data.mode !== "dark") throw Error("mode 只能是 light 或 dark");
++    manifest.mode = data.mode;
++  }
++  for (const key of ["css", "js", "preview"] as const) {
++    const value = data[key];
++    if (value === undefined) continue;
++    const relative = themeRelativePath(value);
++    if (!relative) throw Error(key + " 必须是 theme/ 内的相对路径");
++    manifest[key] = relative;
++  }
++  if (data.vars !== undefined) {
++    if (!isRecord(data.vars)) throw Error("vars 必须是对象");
++    manifest.vars = data.vars;
++  }
++  if (data.chrome !== undefined) {
++    if (!isRecord(data.chrome)) throw Error("chrome 必须是对象");
++    manifest.chrome = data.chrome;
++  }
++  return manifest;
++}
++
++function assetUrl(pluginId: string, relative: string) {
++  const id = pluginId.split("/").map(encodeURIComponent).join("/");
++  const path = relative.split("/").map(encodeURIComponent).join("/");
++  return `/api/themes/${id}/${path}`;
++}
++
++async function lstatOrNull(path: string) {
++  try {
++    return await lstat(path);
++  } catch (error: any) {
++    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
++    throw error;
++  }
++}
++
++export class Themes {
++  private root: string;
++  private runtime: any;
++  private logger: LoggerLike;
++  private warned = new Set<string>();
++
++  constructor(runtime: any, logger: LoggerLike = {}) {
++    this.runtime = runtime;
++    this.root = typeof runtime?.root === "string" ? runtime.root : ".";
++    this.logger = logger;
++  }
++
++  private warnOnce(key: string, message: string, extra?: unknown) {
++    if (this.warned.has(key)) return;
++    this.warned.add(key);
++    try { this.logger.warn?.(message, extra); } catch { /* 日志失败不影响主题发现 */ }
++  }
++
++  private pluginDirectory(id: string) {
++    const parts = id.split("/");
++    return join(
++      this.root,
++      "plugins",
++      ...parts.flatMap((part, index) => index === 0 ? [part] : ["sub", part]),
++    );
++  }
++
++  private plugins(): any[] {
++    try {
++      const list = this.runtime?.list?.();
++      return Array.isArray(list) ? list : [];
++    } catch (error) {
++      this.warnOnce("runtime", "读取插件列表失败，暂不提供主题", { error });
++      return [];
++    }
++  }
++
++  private activePlugins() {
++    return this.plugins().filter((plugin) =>
++      plugin && plugin.status === "active" && !plugin.builtin &&
++      validPluginId(plugin.id) && plugin.id !== DEFAULT_THEME_ID);
++  }
++
++  /**
++   * 读取主题目录内的普通文件。theme/ 目录或路径上的任一段是符号链接都会拒绝；
++   * 文件不存在返回 undefined，其他不安全路径抛 UnsafeThemePathError。
++   */
++  private async themeFile(pluginId: string, relative: string): Promise<string | undefined> {
++    const pluginDir = this.pluginDirectory(pluginId);
++    const pluginInfo = await lstatOrNull(pluginDir);
++    if (!pluginInfo) return undefined;
++    if (pluginInfo.isSymbolicLink() || !pluginInfo.isDirectory())
++      throw new UnsafeThemePathError("插件目录无效");
++    // 嵌套插件目录经过的父目录若被换成指向外部的链接，同样不能读取。
++    const [realPlugins, realPlugin] = await Promise.all([
++      realpath(join(this.root, "plugins")),
++      realpath(pluginDir),
++    ]);
++    if (realPlugin !== realPlugins && !realPlugin.startsWith(realPlugins + sep))
++      throw new UnsafeThemePathError("插件目录越界");
++    const themeDir = join(pluginDir, THEME_DIR);
++    const themeInfo = await lstatOrNull(themeDir);
++    if (!themeInfo) return undefined;
++    if (themeInfo.isSymbolicLink() || !themeInfo.isDirectory())
++      throw new UnsafeThemePathError("主题目录无效");
++    const parts = relative.split("/");
++    let current = themeDir;
++    for (let index = 0; index < parts.length; index++) {
++      current = join(current, parts[index]);
++      const info = await lstatOrNull(current);
++      if (!info) return undefined;
++      if (info.isSymbolicLink()) throw new UnsafeThemePathError("拒绝符号链接");
++      if (index < parts.length - 1) {
++        if (!info.isDirectory()) return undefined;
++      } else if (!info.isFile()) {
++        throw new UnsafeThemePathError("主题文件不是普通文件");
++      }
++    }
++    const [realTheme, realFile] = await Promise.all([realpath(themeDir), realpath(current)]);
++    if (realFile !== realTheme && !realFile.startsWith(realTheme + sep))
++      throw new UnsafeThemePathError("主题文件越界");
++    return current;
++  }
++
++  private async readManifestFile(file: string): Promise<string> {
++    const handle = await open(file, "r");
++    try {
++      const info = await handle.stat();
++      if (!info.isFile()) throw Error("不是普通文件");
++      if (info.size > MAX_MANIFEST_BYTES) throw Error("主题清单超过 64KB");
++      return await handle.readFile("utf8");
++    } finally {
++      try { await handle.close(); } catch { /* ignore */ }
++    }
++  }
++
++  private async loadTheme(pluginId: string): Promise<ThemeItem | undefined> {
++    const key = "theme:" + pluginId;
++    let manifestFile: string | undefined;
++    try {
++      manifestFile = await this.themeFile(pluginId, MANIFEST_FILE);
++    } catch (error: any) {
++      this.warnOnce(key, "主题清单位置无效，已跳过", { id: pluginId, error: error?.message ?? String(error) });
++      return;
++    }
++    if (!manifestFile) return;
++    let manifest: ThemeManifest;
++    try {
++      manifest = parseManifest(await this.readManifestFile(manifestFile));
++    } catch (error: any) {
++      this.warnOnce(key, "主题清单无效，已跳过", { id: pluginId, error: error?.message ?? String(error) });
++      return;
++    }
++    const cssRelative = manifest.css ?? "theme.css";
++    let css: string | undefined;
++    let js: string | undefined;
++    let preview: string | undefined;
++    try {
++      css = await this.themeFile(pluginId, cssRelative);
++      if (manifest.js !== undefined) js = await this.themeFile(pluginId, manifest.js);
++      if (manifest.preview !== undefined) preview = await this.themeFile(pluginId, manifest.preview);
++    } catch (error: any) {
++      this.warnOnce(key, "主题文件路径无效，已跳过", { id: pluginId, error: error?.message ?? String(error) });
++      return;
++    }
++    const item: ThemeItem = {
++      id: pluginId,
++      pluginId,
++      name: manifest.name,
++      mode: manifest.mode,
++    };
++    if (manifest.version !== undefined) item.version = manifest.version;
++    if (manifest.description !== undefined) item.description = manifest.description;
++    if (manifest.author !== undefined) item.author = manifest.author;
++    if (css) item.cssUrl = assetUrl(pluginId, cssRelative);
++    if (js) item.jsUrl = assetUrl(pluginId, manifest.js!);
++    if (preview) item.previewUrl = assetUrl(pluginId, manifest.preview!);
++    if (manifest.vars !== undefined) item.vars = manifest.vars;
++    if (manifest.chrome !== undefined) item.chrome = manifest.chrome;
++    return item;
++  }
++
++  private async discover(): Promise<ThemeItem[]> {
++    const items: ThemeItem[] = [];
++    const seen = new Set<string>();
++    for (const plugin of this.activePlugins()) {
++      if (seen.has(plugin.id)) continue;
++      seen.add(plugin.id);
++      const item = await this.loadTheme(plugin.id);
++      if (item) items.push(item);
++    }
++    return items;
++  }
++
++  private async savedActive(): Promise<string> {
++    const file = join(this.root, CONFIG_FILE);
++    let text: string;
++    try {
++      text = await readFile(file, "utf8");
++    } catch (error: any) {
++      if (error?.code !== "ENOENT")
++        this.warnOnce("config", "读取主题配置失败，已回退默认主题", { error: error?.message ?? String(error) });
++      return DEFAULT_THEME_ID;
++    }
++    try {
++      if (Buffer.byteLength(text) > MAX_CONFIG_BYTES) throw Error("主题配置过大");
++      const data: unknown = JSON.parse(text.replace(/^\uFEFF/, ""));
++      if (!isRecord(data) || data.version !== 1 || typeof data.active !== "string" ||
++          (data.active !== DEFAULT_THEME_ID && !validPluginId(data.active)))
++        throw Error("主题配置格式无效");
++      return data.active;
++    } catch (error: any) {
++      this.warnOnce("config", "主题配置无效，已回退默认主题", { error: error?.message ?? String(error) });
++      return DEFAULT_THEME_ID;
++    }
++  }
++
++  private async resolveActive(items: ThemeItem[]): Promise<string> {
++    const saved = await this.savedActive();
++    if (saved === DEFAULT_THEME_ID) return DEFAULT_THEME_ID;
++    return items.some((item) => item.id === saved) ? saved : DEFAULT_THEME_ID;
++  }
++
++  /** GET /api/themes */
++  async list(): Promise<{ active: string; items: ThemeItem[] }> {
++    const items = [ { ...DEFAULT_THEME } as ThemeItem, ...await this.discover() ];
++    return { active: await this.resolveActive(items), items };
++  }
++
++  /** GET /api/theme */
++  async active(): Promise<string> {
++    return (await this.list()).active;
++  }
++
++  /** POST /api/theme */
++  async setActive(id: unknown): Promise<string> {
++    if (id === DEFAULT_THEME_ID) {
++      await this.writeActive(id);
++      return id;
++    }
++    if (typeof id !== "string" || !validPluginId(id) || id === DEFAULT_THEME_ID)
++      throw httpError(400, "主题 ID 无效");
++    const available = await this.discover();
++    if (!available.some((item) => item.id === id))
++      throw httpError(400, "主题不存在或所属插件未启用");
++    await this.writeActive(id);
++    return id;
++  }
++
++  private async writeActive(id: string) {
++    await mkdir(join(this.root, "config"), { recursive: true });
++    await atomic(join(this.root, CONFIG_FILE), JSON.stringify({ version: 1, active: id }, null, 2));
++  }
++
++  private route(rest: string): { id: string; asset: string } | undefined {
++    const ids = this.plugins()
++      .map((plugin) => plugin?.id)
++      .filter((id): id is string => typeof id === "string" && validPluginId(id))
++      .sort((a, b) => b.length - a.length);
++    for (const id of ids)
++      if (rest.startsWith(id + "/")) return { id, asset: rest.slice(id.length + 1) };
++    const slash = rest.indexOf("/");
++    if (slash <= 0 || slash === rest.length - 1) return undefined;
++    return { id: rest.slice(0, slash), asset: rest.slice(slash + 1) };
++  }
++
++  /** GET /api/themes/<pluginId>/<relative asset>；只服务当前 active 插件的主题目录。 */
++  async readAsset(rest: string): Promise<{ data: Buffer; contentType: string }> {
++    const parsed = this.route(rest);
++    if (!parsed) throw httpError(400, "主题资源路径无效");
++    const asset = decodeAssetPath(parsed.asset);
++    if (!asset) throw httpError(400, "主题资源路径无效");
++    if (!validPluginId(parsed.id) || parsed.id === DEFAULT_THEME_ID)
++      throw httpError(404, "主题不存在");
++    const plugin = this.activePlugins().find((item) => item.id === parsed.id);
++    if (!plugin) throw httpError(404, "主题不存在或所属插件未启用");
++    const theme = await this.loadTheme(parsed.id);
++    if (!theme) throw httpError(404, "主题不存在");
++    let file: string | undefined;
++    try {
++      file = await this.themeFile(parsed.id, asset);
++    } catch (error: any) {
++      if (error instanceof UnsafeThemePathError)
++        throw httpError(403, "拒绝访问主题目录外的资源");
++      throw error;
++    }
++    if (!file) throw httpError(404, "文件不存在");
++    const contentType = CONTENT_TYPES[extname(asset).toLowerCase()];
++    if (!contentType) throw httpError(415, "不支持的主题资源类型");
++    let data: Buffer;
++    try {
++      data = await readFile(file);
++    } catch (error: any) {
++      if (error?.code === "ENOENT") throw httpError(404, "文件不存在");
++      throw error;
++    }
++    return { data, contentType };
++  }
++}
++
++export { DEFAULT_THEME_ID, DEFAULT_THEME };
+diff --git a/core/tts.ts b/core/tts.ts
+new file mode 100644
+index 0000000..73e1073
+--- /dev/null
++++ b/core/tts.ts
+@@ -0,0 +1,172 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ */
++import { ModelConfigError } from "./model-config.ts";
++import { ModelRequestError, withModelResponse } from "./model-http.ts";
++
++export const TTS_ROUTE = "/api/tts/synthesize";
++export const TTS_BODY_LIMIT = 32 * 1024;
++export const TTS_MAX_TEXT = 4096;
++export const TTS_MAX_AUDIO_BYTES = 15 * 1024 * 1024;
++
++export class TtsError extends Error {
++  status: number;
++  constructor(message: string, status = 400) {
++    super(message);
++    this.name = "TtsError";
++    this.status = status;
++  }
++}
++
++type TtsFormat = { responseFormat: "mp3" | "wav"; mime: string };
++
++const TTS_FORMATS: Record<string, TtsFormat> = {
++  "audio/mpeg": { responseFormat: "mp3", mime: "audio/mpeg" },
++  "audio/mp3": { responseFormat: "mp3", mime: "audio/mpeg" },
++  "audio/mpeg3": { responseFormat: "mp3", mime: "audio/mpeg" },
++  "mp3": { responseFormat: "mp3", mime: "audio/mpeg" },
++  "mpeg": { responseFormat: "mp3", mime: "audio/mpeg" },
++  "audio/wav": { responseFormat: "wav", mime: "audio/wav" },
++  "audio/x-wav": { responseFormat: "wav", mime: "audio/wav" },
++  "audio/wave": { responseFormat: "wav", mime: "audio/wav" },
++  "wav": { responseFormat: "wav", mime: "audio/wav" },
++};
++
++const object = (value: unknown): value is Record<string, any> =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++
++function resolveFormat(value: unknown): TtsFormat {
++  if (value === undefined || value === null || value === "") return TTS_FORMATS["audio/mpeg"];
++  if (typeof value !== "string") throw new TtsError("音频格式 format 必须是字符串", 400);
++  const key = value.trim().toLowerCase();
++  const format = TTS_FORMATS[key];
++  if (!format) throw new TtsError("语音合成仅支持 mp3（audio/mpeg）或 wav（audio/wav）格式", 400);
++  return format;
++}
++
++function resolveRequestedVoice(value: unknown): string {
++  if (value === undefined || value === null) return "";
++  if (typeof value !== "string") throw new TtsError("音色 voice 必须是字符串", 400);
++  const voice = value.trim();
++  if (!voice || voice.toLowerCase() === "default") return "";
++  if (voice.length > 64 || /[\u0000-\u001f]/.test(voice))
++    throw new TtsError("音色 voice 格式无效或超过 64 字符", 400);
++  return voice;
++}
++
++function modelVoice(parameters: unknown): string {
++  if (!object(parameters)) return "";
++  const value = parameters.voice;
++  if (typeof value !== "string") return "";
++  const voice = value.trim();
++  if (!voice || voice.length > 64 || /[\u0000-\u001f]/.test(voice)) return "";
++  return voice;
++}
++
++function parseInput(input: unknown) {
++  if (!object(input)) throw new TtsError("语音合成请求格式无效，请提交 JSON 对象", 400);
++  if (typeof input.text !== "string") throw new TtsError("请提供要转换为语音的文字", 400);
++  const text = input.text.trim();
++  if (!text) throw new TtsError("要转换的文字不能为空", 400);
++  if (Array.from(text).length > TTS_MAX_TEXT)
++    throw new TtsError(`语音文本过长（最多 ${TTS_MAX_TEXT} 字符）`, 400);
++  const format = resolveFormat(input.format);
++  const voice = resolveRequestedVoice(input.voice);
++  return { text, format, voice };
++}
++
++/** Only expose a safe audio Content-Type, keeping the requested format as fallback. */
++function responseMime(contentType: string, fallback: string): string {
++  const mime = contentType.split(";")[0].trim().toLowerCase();
++  return /^audio\/[a-z0-9.+-]+$/.test(mime) ? mime : fallback;
++}
++
++export async function synthesizeSpeech(
++  modelConfig: any,
++  input: unknown,
++  signal?: AbortSignal,
++): Promise<{ audio: Buffer; mime: string }> {
++  try {
++    const { text, format, voice } = parseInput(input);
++    if (!modelConfig || typeof modelConfig.snapshot !== "function" || typeof modelConfig.connection !== "function")
++      throw new TtsError("模型配置服务尚未就绪，请稍后重试", 503);
++    const snapshot = modelConfig.snapshot();
++    const selected = snapshot?.bindings?.tts;
++    if (!selected)
++      throw new TtsError("尚未配置语音合成模型，请到「使用配置 → 更多模型用途 → 语音合成」选择 TTS 模型", 400);
++    let connection: any;
++    try {
++      connection = modelConfig.connection(String(selected));
++    } catch (error: any) {
++      if (error instanceof ModelConfigError)
++        throw new TtsError(error.message, Number.isInteger(error.status) ? error.status : 400);
++      throw error;
++    }
++    if (!connection || connection.type !== "tts")
++      throw new TtsError("所选模型不是语音合成（tts）用途，请重新选择", 400);
++    if ((connection.protocol ?? "") !== "openai-compatible")
++      throw new TtsError("语音合成仅支持 openai-compatible 协议的模型", 400);
++    if (typeof connection.model !== "string" || !connection.model.trim() || typeof connection.base_url !== "string")
++      throw new TtsError("语音合成模型连接配置无效，请重新选择模型", 400);
++
++    const resolvedVoice = voice || modelVoice(connection.parameters) || "alloy";
++    const payload = {
++      model: connection.model,
++      input: text,
++      voice: resolvedVoice,
++      response_format: format.responseFormat,
++    };
++    const audio = await withModelResponse(
++      connection,
++      "/audio/speech",
++      payload,
++      async (response: Response) => {
++        const contentType = response.headers.get("content-type") || "";
++        const mime = contentType.split(";")[0].trim().toLowerCase();
++        if (mime && mime !== "application/octet-stream" && !mime.startsWith("audio/")) {
++          try { await response.body?.cancel(); } catch {}
++          throw new TtsError("语音合成服务返回了非音频响应，请检查模型与接口是否支持文字转语音", 502);
++        }
++        const declared = Number(response.headers.get("content-length"));
++        if (Number.isFinite(declared) && declared > TTS_MAX_AUDIO_BYTES) {
++          try { await response.body?.cancel(); } catch {}
++          throw new TtsError("语音合成音频过大（超过 15 MiB 上限），请缩短文本后重试", 502);
++        }
++        const reader = response.body?.getReader();
++        if (!reader) throw new TtsError("语音合成服务未返回音频数据，请稍后重试", 502);
++        const chunks: Uint8Array[] = [];
++        let size = 0;
++        try {
++          while (true) {
++            const { done, value } = await reader.read();
++            if (done) break;
++            if (!value || !value.length) continue;
++            size += value.length;
++            if (size > TTS_MAX_AUDIO_BYTES) {
++              try { await reader.cancel(); } catch {}
++              throw new TtsError("语音合成音频过大（超过 15 MiB 上限），请缩短文本后重试", 502);
++            }
++            chunks.push(value);
++          }
++        } catch (error) {
++          if (error instanceof TtsError) throw error;
++          if (error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
++          throw new TtsError("读取语音合成音频失败，请稍后重试", 502);
++        }
++        if (!size) throw new TtsError("语音合成服务返回了空音频，请稍后重试", 502);
++        return { audio: Buffer.concat(chunks, size), mime: responseMime(contentType, format.mime) };
++      },
++      signal,
++    );
++    return audio;
++  } catch (error: any) {
++    if (error instanceof TtsError) throw error;
++    if (error instanceof ModelConfigError)
++      throw new TtsError(error.message, Number.isInteger(error.status) ? error.status : 400);
++    if (error instanceof ModelRequestError)
++      throw new TtsError(error.message, Number.isInteger(error.status) ? error.status : 502);
++    if (error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
++    throw new TtsError("语音合成失败，请稍后重试", 502);
++  }
++}
+diff --git a/core/web.ts b/core/web.ts
+index 43910dd..70d7a23 100644
+--- a/core/web.ts
++++ b/core/web.ts
+@@ -27,6 +27,11 @@ import { ConsoleAccess } from "./console-access.ts";
+ import { configureNetworkProxy, networkFetch, normalizeProxyURL, proxyAddressError, summary as networkProxySummary, testProxyConnection, validateNetworkProxy } from "./network-proxy.ts";
+ import { configureDownloadSources, normalizeDownloadSettings } from "./download-sources.ts";
+ import { marketAsset, marketMetadata } from "./market-download.ts";
++import { DEEPSEEK_ACCOUNT_BODY_LIMIT, DEEPSEEK_ACCOUNT_ROUTE_PREFIX, handleDeepseekAccountRequest } from "./deepseek-account/routes.ts";
++import { removeLocalPlugin } from "./plugin-remove.ts";
++import { Themes } from "./themes.ts";
++import { exportMemoryArchive, importMemoryArchive, MEMORY_ARCHIVE_BODY_LIMIT } from "./memory-archive.ts";
++import { TTS_BODY_LIMIT, TTS_ROUTE, synthesizeSpeech } from "./tts.ts";
+ 
+ const marketFiles = new Map([
+   ["index.html", "text/html"],
+@@ -44,6 +49,7 @@ const directoryPrefix = (path: string) => path.endsWith(pathSep) ? path : path +
+ 
+ export async function startWeb(config: any, services: any, runtime: any) {
+   const { logger, memory, sessions } = services;
++  const themes = services.themes ?? new Themes(runtime, logger);
+   // 上传图跟着实际记忆根走：配了 memory.root 时，落盘、[[img:]] 引用、/api/media 与备份必须是同一处。
+   const memoryRoot = resolvePath(memory?.root ?? "memory");
+   const memoryPrefix = (() => {
+@@ -175,8 +181,12 @@ export async function startWeb(config: any, services: any, runtime: any) {
+     "memory.js",
+     "context.js",
+     "extensions.js",
++    "sponsor-alipay.jpg",
++    "sponsor-wechat.webp",
+   ]);
++  // 控制台不再要求访问密码：无密码时所有 /api 与 WebSocket 请求直接放行。
+   const authorized = (req: any) =>
++    !access.password ||
+     tokens.has(
+       (req.headers.cookie ?? "").match(/(?:^|; )whale=([a-f0-9]+)/)?.[1],
+     );
+@@ -194,6 +204,23 @@ export async function startWeb(config: any, services: any, runtime: any) {
+       throw Error("请求 JSON 格式无效");
+     }
+   };
++  const rawBody = async (req: any, limit: number) => {
++    const declared = Number(req.headers["content-length"]);
++    const tooLarge = () => {
++      const error = new Error("记忆库文件过大") as Error & { status: number };
++      error.status = 413;
++      return error;
++    };
++    if (Number.isFinite(declared) && declared > limit) throw tooLarge();
++    const chunks: Buffer[] = [];
++    let size = 0;
++    for await (const chunk of req) {
++      size += chunk.length;
++      if (size > limit) throw tooLarge();
++      chunks.push(chunk);
++    }
++    return Buffer.concat(chunks);
++  };
+   const savePersona = (input: any) => {
+     if (sessions.memoryMaintenance) throw Error("记忆恢复中，请稍后编辑人格");
+     return memory.serial(() => {
+@@ -201,6 +228,13 @@ export async function startWeb(config: any, services: any, runtime: any) {
+       return services.modelConfig.savePersona(input);
+     });
+   };
++  const deletePersona = (input: any) => {
++    if (sessions.memoryMaintenance) throw Error("记忆恢复中，请稍后编辑人格");
++    return memory.serial(() => {
++      if (sessions.memoryMaintenance) throw Error("记忆恢复中，请稍后编辑人格");
++      return services.modelConfig.deletePersona(input);
++    });
++  };
+   const handleRequest: RequestListener = async (req, res) => {
+     const send = (status: number, value: any) => {
+       res.writeHead(status, {
+@@ -240,10 +274,17 @@ export async function startWeb(config: any, services: any, runtime: any) {
+       if (req.method === "GET" && req.url?.startsWith("/ui/")) {
+         const asset = req.url.slice(4);
+         if (!assets.has(asset)) return send(404, { error: "文件不存在" });
++        const type = asset.endsWith(".css")
++          ? "text/css; charset=utf-8"
++          : asset.endsWith(".webp")
++            ? "image/webp"
++            : asset.endsWith(".jpg") || asset.endsWith(".jpeg")
++              ? "image/jpeg"
++              : asset.endsWith(".png")
++                ? "image/png"
++                : "text/javascript; charset=utf-8";
+         res.writeHead(200, {
+-          "Content-Type": asset.endsWith(".css")
+-            ? "text/css; charset=utf-8"
+-            : "text/javascript; charset=utf-8",
++          "Content-Type": type,
+           "Cache-Control": "no-cache",
+           "X-Content-Type-Options": "nosniff",
+         });
+@@ -256,7 +297,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
+           "Cache-Control": "no-store",
+           "X-Frame-Options": "DENY",
+           "Content-Security-Policy":
+-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://raw.githubusercontent.com/iinukami/whalelife/main/market/assets/community-icons/; connect-src 'self' https://raw.githubusercontent.com/iinukami/whalelife/main/market/catalog.json; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
++            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://raw.githubusercontent.com/iinukami/whalelife/main/market/assets/community-icons/; media-src 'self' blob:; connect-src 'self' https://raw.githubusercontent.com/iinukami/whalelife/main/market/catalog.json; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+         });
+         res.end(await readFile(new URL("./ui/index.html", import.meta.url)));
+         return;
+@@ -281,6 +322,59 @@ export async function startWeb(config: any, services: any, runtime: any) {
+         return send(200, { ok: true });
+       }
+       if (!authorized(req)) return send(401, { error: "请先登录" });
++      if (pathname === TTS_ROUTE) {
++        if (req.method !== "POST") return send(405, { error: "语音合成接口仅支持 POST 请求" });
++        if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
++          return send(415, { error: "请使用 JSON 提交语音合成请求" });
++        let input: unknown;
++        try {
++          input = await body(req, TTS_BODY_LIMIT);
++        } catch (error: any) {
++          const message = typeof error?.message === "string" ? error.message : "请求格式无效";
++          return send(error?.message === "请求过大" ? 413 : 400,
++            { error: error?.message === "请求过大" ? "语音合成请求过大" : message });
++        }
++        const cancellation = new AbortController();
++        const cancel = () => { if (!res.writableEnded) cancellation.abort(); };
++        res.once("close", cancel);
++        try {
++          const result = await synthesizeSpeech(
++            services.modelConfig,
++            input,
++            AbortSignal.any([lifetime.signal, cancellation.signal]),
++          );
++          if (res.destroyed) return;
++          res.writeHead(200, {
++            "Content-Type": result.mime,
++            "Content-Length": String(result.audio.length),
++            "Cache-Control": "no-store",
++            "X-Content-Type-Options": "nosniff",
++          });
++          res.end(result.audio);
++        } catch (error: any) {
++          if (res.destroyed || cancellation.signal.aborted) return;
++          const status = Number.isInteger(error?.status) ? error.status : 500;
++          send(status, {
++            error: typeof error?.message === "string" && error.message
++              ? error.message
++              : "语音合成失败，请稍后重试",
++          });
++        } finally {
++          res.off("close", cancel);
++        }
++        return;
++      }
++      if (
++        pathname.startsWith(DEEPSEEK_ACCOUNT_ROUTE_PREFIX) &&
++        await handleDeepseekAccountRequest(
++          services.deepseekAccount,
++          pathname,
++          req.method,
++          () => body(req, DEEPSEEK_ACCOUNT_BODY_LIMIT),
++          send,
++        )
++      )
++        return;
+       if (pathname === "/api/console/access" && req.method === "GET") return send(200, access.view());
+       if (pathname === "/api/console/access" && req.method === "POST") {
+         if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json")
+@@ -464,6 +558,26 @@ export async function startWeb(config: any, services: any, runtime: any) {
+         finally { lastOfficial = undefined; }
+       }
+       const memoryUrl = new URL(req.url!, access.localUrl);
++      if (memoryUrl.pathname === "/api/memory/archive/export" && req.method === "GET") {
++        const result = await exportMemoryArchive(services);
++        res.writeHead(200, {
++          "Content-Type": "application/octet-stream",
++          "Content-Length": String(result.buffer.length),
++          "Content-Disposition": `attachment; filename="whalelife-memory-${result.archiveId}.whalemem"`,
++          "Cache-Control": "no-store",
++          "X-Content-Type-Options": "nosniff",
++          "X-WhaleLife-Archive-Id": result.archiveId,
++        });
++        return res.end(result.buffer);
++      }
++      if (memoryUrl.pathname === "/api/memory/archive/import" && req.method === "POST") {
++        const contentType = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
++        if (contentType === "application/json")
++          return send(400, { error: "请直接上传 .whalemem ZIP 文件，不要使用 JSON 包装。" });
++        const raw = await rawBody(req, MEMORY_ARCHIVE_BODY_LIMIT);
++        if (!raw.length) return send(400, { error: "导入文件为空" });
++        return send(200, await importMemoryArchive(services, raw));
++      }
+       if (memoryUrl.pathname === "/api/session/list" && req.method === "GET") {
+         const entries = await memory.listSessionMeta();
+         return send(200, { items: Object.entries<any>(entries).filter(([, meta]) => !meta.deleted)
+@@ -621,6 +735,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
+       }
+       if (req.method === "POST" && req.url === "/api/persona/config")
+         return send(200, await savePersona(await body(req)));
++      if (req.method === "POST" && req.url === "/api/persona/delete")
++        return send(200, await deletePersona(await body(req)));
+       if (req.method === "POST" && req.url === "/api/persona") {
+         const input = await body(req);
+         const snapshot = services.modelConfig.snapshot();
+@@ -799,6 +915,61 @@ export async function startWeb(config: any, services: any, runtime: any) {
+         await runtime.action(data.id, data.action);
+         return send(200, { ok: true });
+       }
++      if (req.method === "POST" && pathname === "/api/plugin-remove") {
++        let input: any;
++        try {
++          input = await body(req, 4096);
++        } catch (error: any) {
++          return send(400, { error: error?.message ?? "请求格式无效。" });
++        }
++        if (!input || typeof input !== "object" || Array.isArray(input) || typeof input.id !== "string")
++          return send(400, { error: "插件 ID 无效。" });
++        try {
++          await removeLocalPlugin(runtime.root, runtime, input.id, logger);
++          return send(200, { ok: true, id: input.id });
++        } catch (error: any) {
++          const status = Number.isInteger(error?.status) && error.status >= 400 && error.status < 500
++            ? error.status
++            : 400;
++          return send(status, { error: error?.message ?? "卸载插件失败。" });
++        }
++      }
++      if (req.method === "GET" && pathname === "/api/themes")
++        return send(200, await themes.list());
++      if (req.method === "GET" && pathname === "/api/theme")
++        return send(200, { active: await themes.active() });
++      if (req.method === "POST" && pathname === "/api/theme") {
++        let input: any;
++        try {
++          input = await body(req, 4096);
++        } catch (error: any) {
++          return send(400, { error: error?.message ?? "请求格式无效" });
++        }
++        if (!input || typeof input !== "object" || Array.isArray(input) || typeof input.id !== "string")
++          return send(400, { error: "主题 ID 无效" });
++        try {
++          const active = await themes.setActive(input.id);
++          return send(200, { ok: true, active });
++        } catch (error: any) {
++          return send(Number.isInteger(error?.status) ? error.status : 400,
++            { error: error?.message ?? "设置主题失败" });
++        }
++      }
++      if (req.method === "GET" && pathname.startsWith("/api/themes/")) {
++        try {
++          const asset = await themes.readAsset(pathname.slice("/api/themes/".length));
++          res.writeHead(200, {
++            "Content-Type": asset.contentType,
++            "Cache-Control": "no-cache",
++            "X-Content-Type-Options": "nosniff",
++          });
++          res.end(asset.data);
++          return;
++        } catch (error: any) {
++          return send(Number.isInteger(error?.status) ? error.status : 400,
++            { error: error?.message ?? "读取主题资源失败" });
++        }
++      }
+       if (await routes.serve(req.method!, memoryUrl.pathname, req, res)) return;
+       send(404, { error: "接口不存在" });
+     } catch (error: any) {
+@@ -964,6 +1135,8 @@ export async function startWeb(config: any, services: any, runtime: any) {
+           webInboxes.set(turnId, inbox);
+           send({ type: "started", turn: turnId });
+           entered = true;
++          const deepThinking = typeof data.deepThinking === "boolean" ? data.deepThinking : undefined;
++          const webSearch = typeof data.webSearch === "boolean" ? data.webSearch : undefined;
+           await channels.web(
+             data.session,
+             marked,
+@@ -975,6 +1148,7 @@ export async function startWeb(config: any, services: any, runtime: any) {
+             (text: string, round: number, replace?: boolean) => send({
+               type: "reasoning", turn: turnId, round, text, ...(replace && { replace: true }),
+             }),
++            { deepThinking, webSearch },
+           );
+         } catch (error) {
+           // 界是「用户消息有没有落库」，不是「模型有没有回话」：落库之后历史里

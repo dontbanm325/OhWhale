@@ -1,0 +1,5 @@
+id: segmented-expression
+name: 分段式表达
+version: 0.1.0
+description: 把回复按意群拆成多条短气泡（仿 QQ 分条表达），通过官方当轮上下文注入实现，不改核心与聊天历史。
+apiVersion: "1.0.0"

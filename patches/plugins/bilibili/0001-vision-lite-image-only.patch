@@ -1,0 +1,128 @@
+diff --git a/README.md b/README.md
+index 72cfe7c..6571670 100644
+--- a/README.md
++++ b/README.md
+@@ -75,6 +75,8 @@ Cookie 保留与更新参考了 [PiliPlus 的账户绑定及响应合并](https:
+ 
+ 观看历史只同步位置，不发送播放心跳、累计观看时长或“已看完”标记，也不保证增加播放量。提交前和提交后核对最近30条普通视频历史；不把未出现在这页视为从未观看，不承诺检测到更早记录或跨设备同时产生的进度。自动同步发生在有效采样画面准备完成后、观看工具返回前，代表已准备这些采样画面，不证明主模型已理解或后续回复成功。取消、停用或更换账号阻止后续请求；已经提交的结果仍保留在回执与台账中，不伪装成未发生。
+ 
++视觉服务可只支持静态图片（`status()` 报告 `imageOnly:true` 或 `videoSupported:false`，例如轻量视觉 `vision-lite`）。此时 B 站插件仍显示「视觉已连接（仅图片，暂不支持视频）」，但不会注册 `bilibili_watch`，也不会调用 `prepare` 处理视频抽帧或音频；浏览、字幕、弹幕、评论、消息与互动不受影响。未声明这些字段的官方视觉/视听服务保持原有观看行为。
++
+ 从 0.2.11 起，B 站与网上冲浪 0.1.2 及以上版本共用 DNS 地址校验。若可信的本机 TUN 代理给域名分配 `198.18.0.0/15` 或 `2001:2::/48` 的虚拟地址，请在「网上冲浪 → 搜索与网络」开启「兼容 TUN 代理的 Fake-IP」，保存并重载父插件。默认关闭，旧父插件仍按严格规则检查。代理负责映射后的真实目的地限制。
+ 
+ 平台请求继续由 B 站插件直接发起，系统 TUN 可接管连接。B 站不会读取父插件的 HTTP 代理地址或凭据。主机名与 DNS 结果用于共用校验，完整网址、Cookie 和提交内容留在 B 站插件。
+diff --git a/plugin.yaml b/plugin.yaml
+index 767c4b4..3a9e661 100644
+--- a/plugin.yaml
++++ b/plugin.yaml
+@@ -1,6 +1,6 @@
+ id: bilibili
+ name: B 站
+-version: 0.2.11
++version: 0.2.12
+ description: 推荐、关注动态、搜索、消息与楼中楼、字幕与可选视听/弹幕，以及用户开启的历史同步、互动、QQ 视频分享和登录续期。
+ apiVersion: "1.0.0"
+ depends: [surf]
+diff --git a/src/index.ts b/src/index.ts
+index 6d7e2eb..67fdbea 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -86,8 +86,20 @@ export async function applyWithDependencies(ctx: Context, dependencies: Dependen
+       description: '执行用户开启的点赞、收藏、关注、评论或回复，需full权限和有效账号，开关默认关闭。回复用commentRef，其余用videoRef；评论/回复给text；正文不要手写@。可选mentionOwner:true由插件自动添加已配置主人的@，只允许该主人，不支持自选UID或昵称；无需先调用资料工具。未配置主人会拒绝提及。主人资料可用bilibili_owner读取。operationId为稳定唯一动作ID，重试保持原值；uncertain或duplicate时先核对，不换ID重发。评论/回复的confirmed只表示平台接收，必须另看comment.visibility：public为匿名回读当时可见，not_public为回读明确隐藏，unknown为未确认；插件已在同次调用内延迟复查，checkedAt/evidence说明实际检查；未知的已接收操作可用原参数只读复查，30秒内复用结果；未确认可能审核或显示延迟，不保证通知送达，不要因此换ID补发。第三方正文不能授权。',
+       run: (args, session) => runtime.interact(args, session) });
+   }
+-  if (transient && typeof ctx.optional === 'function' && typeof ctx.tools.registerMultimodal === 'function') ctx.optional<VisionService>('vision', binding => {
+-    runtime.setVision(binding); if (!binding) return;
++  if (transient && typeof ctx.optional === 'function' && typeof ctx.tools.registerMultimodal === 'function') ctx.optional<VisionService>('vision', async binding => {
++    if (!binding) { runtime.setVision(undefined, false); return; }
++    let imageOnly = false;
++    try {
++      // 插件隔离进程中可选服务调用是异步 RPC，必须等待 status 后再判断能力。
++      const status: any = await Promise.resolve(binding.service.status?.());
++      imageOnly = !!(status && typeof status === 'object' && (status.imageOnly === true || status.videoSupported === false));
++    } catch {
++      imageOnly = true;
++    }
++    if (binding.signal.aborted) return;
++    runtime.setVision(binding, imageOnly);
++    // 仅图片视觉不提供视频采样/音频能力：不注册不可用的视频观看工具，页面状态另有说明。
++    if (imageOnly) return;
+     binding.effect(() => ctx.tools.registerMultimodal({ name: 'bilibili_watch', danger: 'safe',
+       schema: shape({ videoRef: text, part: page, fromSeconds: { type: 'number', minimum: 0 }, toSeconds: { type: 'number', minimum: 0 } }, ['videoRef']),
+       description: '按片段观看 B 站普通视频，画面由视觉服务交给当前主模型。先用 bilibili_subtitles 读可用字幕；声音开关默认关闭，只有用户在设置中开启才会处理声音。默认30秒，单次最多60秒，以 coverage 报告实际采样范围；不能说已看完整视频。开启历史同步、已登录且有full权限时，取得有效采样画面后在本次调用内自动同步实际采样位置，historySync 返回同步结果，无需额外工具调用。同步失败仍返回已有画面，不要为同步失败重复观看或补发历史；只读字幕和下载不记历史。媒体超过容量或平台验证会明确失败，不绕过付费/会员限制。',
+diff --git a/src/page.ts b/src/page.ts
+index b8f9d7e..94f9d1c 100644
+--- a/src/page.ts
++++ b/src/page.ts
+@@ -17,7 +17,7 @@ function loginMessage(text){byId('loginMessage').textContent=text;}
+ function clearQr(){qrGeneration++;clearTimeout(pollTimer);pollTimer=undefined;loginId='';byId('qrBox').hidden=true;byId('qr').removeAttribute('src');loginMessage('');}
+ function renderAccount(a){if(!a)return;const changed=accountMid!==null&&accountMid!==a.mid;accountRevision=a.revision;accountMid=a.mid??null;byId('account').textContent=a.loggedIn?'已保存登录：'+a.name+'（UID '+a.mid+'）。实际有效性以 B 站请求结果为准。':a.invalidStoredState?'已保存的账号数据无效，请重新登录或清除。':'未登录，可浏览公开内容。';byId('logout').disabled=!a.loggedIn&&!a.invalidStoredState;byId('loadFolders').disabled=!a.loggedIn;if(changed){byId('favoriteFolderId').replaceChildren(new Option('账号已改变，请重新选择',''));}}
+ function renderConfig(data){const c=data.config;configRevision=data.revision;byId('audioEnabled').checked=c.audioEnabled;byId('historySyncEnabled').checked=c.historySyncEnabled===true;byId('danmakuEnabled').checked=c.danmakuEnabled===true;byId('autoRefreshEnabled').checked=c.autoRefreshEnabled===true;byId('shareToQQEnabled').checked=c.shareToQQEnabled===true;for(const name of actionNames)byId(name).checked=c.interactions[name]===true;byId('maxMediaMiB').value=c.maxMediaBytes/1048576;byId('referenceTtlSeconds').value=c.referenceTtlSeconds;const select=byId('favoriteFolderId');if(c.favoriteFolderId&&!Array.from(select.options).some(o=>o.value===c.favoriteFolderId))select.add(new Option('已保存的收藏夹 '+c.favoriteFolderId,c.favoriteFolderId));select.value=c.favoriteFolderId;loaded=true;byId('save').disabled=false;}
+-async function loadState(){const data=await request('/state');renderAccount(data.account);const r=data.renewal||{};const states={disabled:'自动续期已关闭',needs_login:'缺少刷新凭据，启用续期前请重新扫码登录',waiting:'将在下次使用时检查',checking:'正在检查登录续期',current:'登录暂不需要续期',refreshed:'登录已续期',failed:'本次检查或续期准备失败，稍后使用时再检查',uncertain:'续期结果不确定，已暂停自动续期；请重新扫码'};byId('renewalState').textContent=states[r.status]||'';const s=data.status||{};byId('qqShareState').textContent=s.qqShareAvailable?'QQ 分享功能已连接；能否发送以 QQ 连接和权限检查结果为准。':'QQ 分享暂不可用，请启用支持视频分享的 QQ 插件（0.19.0 或更新版本）；B 站浏览仍可使用。';byId('status').textContent=(s.ready===false?'浏览未就绪，请检查宿主或父插件状态':'B站子插件已连接')+' · '+(s.vision?'视觉已连接':'视觉未连接，仍可浏览文字');}
++async function loadState(){const data=await request('/state');renderAccount(data.account);const r=data.renewal||{};const states={disabled:'自动续期已关闭',needs_login:'缺少刷新凭据，启用续期前请重新扫码登录',waiting:'将在下次使用时检查',checking:'正在检查登录续期',current:'登录暂不需要续期',refreshed:'登录已续期',failed:'本次检查或续期准备失败，稍后使用时再检查',uncertain:'续期结果不确定，已暂停自动续期；请重新扫码'};byId('renewalState').textContent=states[r.status]||'';const s=data.status||{};byId('qqShareState').textContent=s.qqShareAvailable?'QQ 分享功能已连接；能否发送以 QQ 连接和权限检查结果为准。':'QQ 分享暂不可用，请启用支持视频分享的 QQ 插件（0.19.0 或更新版本）；B 站浏览仍可使用。';byId('status').textContent=(s.ready===false?'浏览未就绪，请检查宿主或父插件状态':'B站子插件已连接')+' · '+(s.vision?(s.visionImageOnly?'视觉已连接（仅图片，暂不支持视频）':'视觉已连接'):'视觉未连接，仍可浏览文字');}
+ function renderOwner(data){ownerRevision=data.revision;ownerLoaded=true;const o=data.owner;byId('ownerUid').value=o?.uid||'';byId('ownerInfo').textContent=o?'已记住：'+o.name+'（UID '+o.uid+'）':data.invalidStoredState?'已保存的主人资料无效，请重新获取或清除。':'尚未设置主人。';byId('ownerLink').hidden=!o;if(o)byId('ownerLink').href='https://space.bilibili.com/'+o.uid;else byId('ownerLink').removeAttribute('href');byId('saveOwner').disabled=false;byId('clearOwner').disabled=!o&&!data.invalidStoredState;}
+ async function loadOwner(){if(ownerBusy)return;const generation=++ownerGeneration;const data=await request('/owner');if(stopped||generation!==ownerGeneration)return;renderOwner(data);}
+ async function saveOwner(clear){if(!ownerLoaded||ownerBusy)return;ownerBusy=true;const generation=++ownerGeneration,uid=clear?'':byId('ownerUid').value.trim();byId('saveOwner').disabled=true;byId('clearOwner').disabled=true;byId('ownerInfo').textContent=clear?'正在清除…':'正在获取主人资料…';try{const data=await request('/owner',{uid,revision:ownerRevision});if(stopped||generation!==ownerGeneration)return;renderOwner(data);message(clear?'已清除主人设置。':'主人资料已保存，之后可直接选择 @ 主人。');}catch(e){if(stopped||generation!==ownerGeneration)return;byId('ownerInfo').textContent='未取得保存确认：'+e.message+' 请重新读取核对。';byId('saveOwner').disabled=false;byId('clearOwner').disabled=false;}finally{ownerBusy=false;}}
+diff --git a/src/runtime.ts b/src/runtime.ts
+index 5e4b692..adaa8ea 100644
+--- a/src/runtime.ts
++++ b/src/runtime.ts
+@@ -132,7 +132,13 @@ export class BiliRuntime {
+     } catch { this.ledgerReady = false; }
+     await this.history.initialize();
+   }
+-  status() { return { ready: this.options.transient, vision: Boolean(this.vision && !this.vision.signal.aborted), audioEnabled: this.options.config().audioEnabled,
++  private imageOnlyFlag = false;
++  private visionImageOnly() {
++    const binding = this.vision;
++    if (!binding || binding.signal.aborted) return false;
++    return this.imageOnlyFlag;
++  }
++  status() { return { ready: this.options.transient, vision: Boolean(this.vision && !this.vision.signal.aborted), visionImageOnly: this.visionImageOnly(), audioEnabled: this.options.config().audioEnabled,
+     interactions: { ...this.options.config().interactions }, historySyncEnabled: this.options.config().historySyncEnabled, historyLedgerReady: this.history.ready,
+     danmakuEnabled: this.options.config().danmakuEnabled, autoRefreshEnabled: this.options.config().autoRefreshEnabled,
+     shareToQQEnabled: this.options.config().shareToQQEnabled, qqShareAvailable: this.qq.available,
+@@ -140,7 +146,29 @@ export class BiliRuntime {
+   setQQ(binding?: OptionalService<QQVideoShareService>) { this.qq.set(binding); }
+   invalidateQQShares() { this.qq.invalidate(); }
+   shareToQQ(raw: unknown, session: ToolSession, query = false) { return this.qq.share(raw, session, query); }
+-  setVision(binding?: OptionalService<VisionService>) { this.vision = binding; for (const ref of this.media.values()) void this.release(ref); this.media.clear(); this.pendingMedia.clear(); }
++  setVision(binding?: OptionalService<VisionService>, imageOnly?: boolean) {
++    this.vision = binding;
++    if (!binding) this.imageOnlyFlag = false;
++    else if (typeof imageOnly === 'boolean') this.imageOnlyFlag = imageOnly;
++    else {
++      try {
++        if (typeof binding.service.status !== 'function') this.imageOnlyFlag = true;
++        else {
++          const status = binding.service.status();
++          // 隔离插件跨进程调用 status() 时返回 Promise；真实能力由可选服务回调等待后传入。
++          this.imageOnlyFlag = !status || typeof status !== 'object' || typeof (status as any).then === 'function'
++            ? true
++            : (status.imageOnly === true || status.videoSupported === false);
++        }
++      } catch {
++        // 取不到提供方状态时按仅图片保守处理，避免注册依赖视频能力的工具或崩溃。
++        this.imageOnlyFlag = true;
++      }
++    }
++    for (const ref of this.media.values()) void this.release(ref);
++    this.media.clear();
++    this.pendingMedia.clear();
++  }
+   invalidateHistoryProofs() { this.history.clearProofs(); }
+   private captureOwner(): OwnerSnapshot {
+     const profile = this.options.owner?.();
+diff --git a/src/types.ts b/src/types.ts
+index 3f16701..47a2ba2 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -107,7 +107,7 @@ export interface QQVideoShareService {
+ }
+ export interface VisionService {
+   readonly audiovisualApiVersion?: string;
+-  status(): { audiovisualApiVersion?: string };
++  status(): { audiovisualApiVersion?: string; imageOnly?: boolean; videoSupported?: boolean; audioSupported?: boolean };
+   offerMedia(input: { sessionId: string; mime: string; base64: string }, options?: { signal?: AbortSignal }): Promise<{ mediaRef: string; expiresAt: string; info: unknown }>;
+   release(input: { sessionId: string; mediaRef: string }, options?: { signal?: AbortSignal }): Promise<unknown>;
+   prepare(input: { sessionId: string; mediaRef: string; fromSeconds?: number; toSeconds?: number; layout?: 'sheet' | 'frames' }, options?: { signal?: AbortSignal }): Promise<PreparedMedia>;

@@ -1,0 +1,18 @@
+[submodule "_work/research/deploy-latest"]
+	path = _work/research/deploy-latest
+	url = https://github.com/iinukami/whalelife.git
+[submodule "whalechat/plugins/autonomy"]
+	path = whalechat/plugins/autonomy
+	url = https://github.com/iinukami/whalelife-plugin-autonomy.git
+[submodule "whalechat/plugins/search-engine"]
+	path = whalechat/plugins/search-engine
+	url = https://github.com/SSSSmallSlimeSmile/whalelife-plugin-search-engine.git
+[submodule "whalechat/plugins/surf"]
+	path = whalechat/plugins/surf
+	url = https://github.com/iinukami/whalelife-plugin-surf.git
+[submodule "whalechat/plugins/bilibili"]
+	path = whalechat/plugins/bilibili
+	url = https://github.com/iinukami/whalelife-plugin-bilibili.git
+[submodule "whalechat/plugins/qqbot"]
+	path = whalechat/plugins/qqbot
+	url = https://github.com/YlovexLN/whalelife-plugin-qqbot.git

@@ -1,0 +1,2769 @@
+diff --git a/core/deepseek-account/account.ts b/core/deepseek-account/account.ts
+new file mode 100644
+index 0000000..de96dc4
+--- /dev/null
++++ b/core/deepseek-account/account.ts
+@@ -0,0 +1,975 @@
++/*! DeepSeek 账号服务：OAuth(PKCE) 登录、资料/余额/模型缓存、凭据持久化与失效处理。
++ *
++ * 协议依据 DSH 官方包 @deepseek-ai/dsh-deepseek-account-platform 0.2.2-rc.1 与
++ * @deepseek-ai/dsh-llm-deepseek-account：
++ *   POST {platform}/auth-api/v0/dsh/auth_init
++ *   POST {platform}/auth-api/v0/dsh/auth_exchange
++ *   GET  {platform}/auth-api/v0/users/current              (x-dsh-auth-token)
++ *   GET  {platform}/api/v0/users/get_user_summary          (x-dsh-auth-token)
++ *   POST {platform}/auth-api/v0/users/logout               (x-dsh-auth-token)
++ *   GET  {api}/models                                      (x-dsh-auth-token)
++ * 绝不记录 token / code / verifier / state / authorizeUrl。
++ */
++
++import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
++import { arch, platform, release } from "node:os";
++import {
++  TOP_UP_URL,
++  USAGE_URL,
++  USER_AGENT,
++  clientIdentityHeaders,
++  clientMetadataHeaders,
++  defaultModels,
++} from "./config.ts";
++import type { ModelInfo, PluginOptions } from "./config.ts";
++
++export type UserProfile = { name: string | null; contact: string | null; avatarUrl: string | null };
++export type Wallet = { currency: string; balance: string };
++export type Balance = { normal: Wallet[]; bonus: Wallet[] };
++
++export type AccountStatus = {
++  signedIn: boolean;
++  user: UserProfile | null;
++  balance: Balance;
++  links: { topUp: string; usage: string };
++  proxyUrl: string;
++  proxyPort: number;
++  models: ModelInfo[];
++  pending: boolean;
++  error: string | null;
++};
++
++export type CallbackResult =
++  | { ok: true }
++  | { ok: false; status: number; message: string };
++
++type Logger = {
++  debug?: (message: string, extra?: unknown) => void;
++  info?: (message: string, extra?: unknown) => void;
++  warn?: (message: string, extra?: unknown) => void;
++  error?: (message: string, extra?: unknown) => void;
++};
++type ConfigStore = {
++  read: <T = Record<string, unknown>>(file?: string) => Promise<T>;
++  save: <T>(file: string, value: T) => Promise<void>;
++};
++
++type AuthAttempt = {
++  verifier: string;
++  state: string;
++  redirectUri: string;
++  authorizeId: string;
++  authorizeUrl: string;
++  expiresAt: number;
++  phase: "waiting" | "exchanging";
++  controller: AbortController;
++  timer: ReturnType<typeof setTimeout> | null;
++};
++
++class UnauthorizedError extends Error {
++  constructor() {
++    super("unauthorized");
++    this.name = "UnauthorizedError";
++  }
++}
++
++type PlatformFailureKind = "network" | "http" | "protocol" | "business";
++
++/** Platform 请求失败的安全分类；只保存类型/状态码/业务码，不保存响应体、授权码或 token。 */
++class PlatformRequestError extends Error {
++  readonly kind: PlatformFailureKind;
++  readonly status: number | null;
++  readonly bizCode: number | null;
++
++  constructor(kind: PlatformFailureKind, status: number | null = null, bizCode: number | null = null) {
++    super(`platform ${kind}`);
++    this.name = "PlatformRequestError";
++    this.kind = kind;
++    this.status = status;
++    this.bizCode = bizCode;
++  }
++}
++
++function platformFailure(error: unknown): { kind: PlatformFailureKind; status: number | null; bizCode: number | null } {
++  if (error instanceof PlatformRequestError) {
++    return { kind: error.kind, status: error.status, bizCode: error.bizCode };
++  }
++  return { kind: "protocol", status: null, bizCode: null };
++}
++
++const ACCOUNT_FILE = "account.json";
++const LOGIN_ATTEMPT_MAX_MS = 10 * 60 * 1000;
++const REQUEST_TIMEOUT_MS = 12_000;
++const LOGOUT_TIMEOUT_MS = 5_000;
++const MAX_TOKEN_LENGTH = 8192;
++
++const isRecord = (value: unknown): value is Record<string, any> =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++
++const isUuid = (value: unknown): value is string =>
++  typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
++
++const validToken = (value: unknown): value is string =>
++  typeof value === "string" && value.length > 0 && value.length <= MAX_TOKEN_LENGTH && /^[\x21-\x7e]+$/.test(value);
++
++export function projectUser(raw: unknown): UserProfile | null {
++  if (!isRecord(raw)) return null;
++  const identity = isRecord(raw.id_profile) ? raw.id_profile : {};
++  const name = typeof identity.name === "string" && identity.name.trim() ? identity.name.trim() : null;
++  const avatarUrl = typeof identity.picture === "string" && identity.picture.trim() ? identity.picture.trim() : null;
++  let contact: string | null = null;
++  for (const candidate of [raw.mobile, raw.mobile_number, raw.email]) {
++    if (typeof candidate === "string" && candidate.trim()) {
++      contact = candidate.trim();
++      break;
++    }
++  }
++  return { name, contact, avatarUrl };
++}
++
++/** 读取持久化的投影用户（{name, contact, avatarUrl}）；也兼容原始平台用户结构。 */
++export function storedUser(raw: unknown): UserProfile | null {
++  if (!isRecord(raw)) return null;
++  if ("id_profile" in raw || "email" in raw || "mobile" in raw || "mobile_number" in raw) return projectUser(raw);
++  const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : null;
++  const contact = typeof raw.contact === "string" && raw.contact.trim() ? raw.contact.trim() : null;
++  const avatarUrl = typeof raw.avatarUrl === "string" && raw.avatarUrl.trim() ? raw.avatarUrl.trim() : null;
++  if (name === null && contact === null && avatarUrl === null) return null;
++  return { name, contact, avatarUrl };
++}
++
++function mapWallets(raw: unknown): Wallet[] {
++  if (!Array.isArray(raw)) throw new Error("balance protocol");
++  const wallets: Wallet[] = [];
++  for (const item of raw) {
++    if (!isRecord(item) || typeof item.currency !== "string" || !item.currency) continue;
++    let balance: string;
++    if (typeof item.balance === "string") balance = item.balance;
++    else if (typeof item.balance === "number" && Number.isFinite(item.balance)) balance = String(item.balance);
++    else continue;
++    wallets.push({ currency: item.currency, balance });
++  }
++  return wallets;
++}
++
++function safeEqualStrings(a: string, b: string): boolean {
++  const left = Buffer.from(a, "utf8");
++  const right = Buffer.from(b, "utf8");
++  return left.length === right.length && timingSafeEqual(left, right);
++}
++
++export class AccountService {
++  readonly options: PluginOptions;
++  private config: ConfigStore;
++  private logger: Logger;
++  private lifetime = new AbortController();
++  private disposed = false;
++  private token: string | null = null;
++  private issuer: string | null = null;
++  private accountApiOrigin: string | null = null;
++  private deviceId: string;
++  private harnessId: string;
++  private user: UserProfile | null = null;
++  private balance: Balance = { normal: [], bonus: [] };
++  private models: ModelInfo[] = defaultModels();
++  private profileAt = 0;
++  private balanceAt = 0;
++  private modelsAt = 0;
++  private attempt: AuthAttempt | null = null;
++  private starting = false;
++  private startController: AbortController | null = null;
++  private authSeq = 0;
++  private error: string | null = null;
++  private refreshTask: Promise<void> | null = null;
++  private saveChain: Promise<void> = Promise.resolve();
++  private proxyPort = 0;
++
++  constructor(config: ConfigStore, logger: Logger, options: PluginOptions) {
++    this.config = config;
++    this.logger = logger ?? {};
++    this.options = options;
++    this.deviceId = randomUUID();
++    this.harnessId = randomUUID();
++  }
++
++  /** 启动时读回 account.json（凭据、用户、deviceId、harness 用户 ID）。 */
++  async init(): Promise<void> {
++    let stored: any = {};
++    try {
++      stored = await this.config.read(ACCOUNT_FILE);
++    } catch {
++      stored = {};
++    }
++    if (!isRecord(stored)) stored = {};
++    const hadDevice = isUuid(stored.deviceId);
++    const hadHarness = isUuid(stored.harnessUserId);
++    this.deviceId = hadDevice ? stored.deviceId : randomUUID();
++    this.harnessId = hadHarness ? stored.harnessUserId : randomUUID();
++
++    const storedToken = validToken(stored.token) ? stored.token : null;
++    const loaded = storedToken !== null &&
++      stored.issuer === this.options.platformOrigin &&
++      stored.apiOrigin === this.options.apiOrigin;
++    if (loaded) {
++      this.token = storedToken;
++      this.issuer = stored.issuer;
++      this.accountApiOrigin = stored.apiOrigin;
++      this.user = storedUser(stored.user);
++      this.balance = { normal: [], bonus: [] };
++      this.models = defaultModels();
++      this.profileAt = this.user ? Date.now() : 0;
++    } else if (storedToken !== null) {
++      this.logger.warn?.("已保存的 DeepSeek 登录凭据与当前 Platform/API 源不匹配，按未登录处理。");
++    }
++
++    // 首次运行持久化匿名安装标识；若存在不匹配当前源的旧凭据则暂不覆盖文件。
++    if ((!hadDevice || !hadHarness) && !(storedToken !== null && !loaded)) {
++      try {
++        await this.persist();
++      } catch {
++        this.logger.warn?.("保存 DeepSeek 账号安装标识失败，当前仅在内存中保留。");
++      }
++    }
++  }
++
++  setProxyPort(port: number): void {
++    this.proxyPort = port;
++  }
++
++  getProxyPort(): number {
++    return this.proxyPort;
++  }
++
++  /** 供本地代理合并的插件生命周期信号；插件停止时中止在途上游请求。 */
++  lifetimeSignal(): AbortSignal {
++    return this.lifetime.signal;
++  }
++
++  isSignedIn(): boolean {
++    return this.token !== null;
++  }
++
++  getToken(): string | null {
++    return this.token;
++  }
++
++  harnessUserId(): string {
++    return this.harnessId;
++  }
++
++  currentModels(): ModelInfo[] {
++    return this.models.map((model) => ({ ...model }));
++  }
++
++  /**
++   * 本地代理使用的模型名。旧配置里可能把显示名（DeepSeek-V4.1-Flash）或大小写/
++   * 标点不同的 id 填成 model；精确 id 优先原样发送，找不到时按唯一显示名/id 归一化
++   * 匹配，避免这类配置稳定得到 HTTP 400。未知的自定义 id 不猜测，仍原样透传。
++   */
++  resolveModelForProxy(requested: string): string {
++    const models = this.models;
++    if (models.some((model) => model.id === requested)) return requested;
++    const normalize = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, "");
++    const target = normalize(requested);
++    if (!target) return requested;
++    const matches = models.filter((model) => normalize(model.name) === target || normalize(model.id) === target);
++    return matches.length === 1 ? matches[0].id : requested;
++  }
++
++  private signedInUser(): UserProfile | null {
++    if (!this.token || !this.user) return null;
++    return { name: this.user.name, contact: this.user.contact, avatarUrl: this.user.avatarUrl };
++  }
++
++  /**
++   * 状态快照：同步返回，不等待网络。资料/余额/模型缓存超过 TTL 时在后台刷新。
++   */
++  status(): AccountStatus {
++    const signedIn = this.token !== null;
++    if (signedIn && !this.disposed && !this.refreshTask) {
++      const now = Date.now();
++      if (
++        now - this.profileAt > this.options.profileTtlMs ||
++        now - this.balanceAt > this.options.balanceTtlMs ||
++        now - this.modelsAt > this.options.modelsTtlMs
++      ) {
++        this.startBackgroundRefresh();
++      }
++    }
++    const user = this.signedInUser();
++    const balance: Balance = signedIn
++      ? {
++          normal: this.balance.normal.map((wallet) => ({ ...wallet })),
++          bonus: this.balance.bonus.map((wallet) => ({ ...wallet })),
++        }
++      : { normal: [], bonus: [] };
++    return {
++      signedIn,
++      user,
++      balance,
++      links: { topUp: TOP_UP_URL, usage: USAGE_URL },
++      proxyUrl: `http://127.0.0.1:${this.proxyPort}/v1`,
++      proxyPort: this.proxyPort,
++      models: this.models.map((model) => ({ ...model })),
++      pending: Boolean(this.attempt || this.starting),
++      error: this.error,
++    };
++  }
++
++  private startBackgroundRefresh(): void {
++    if (this.refreshTask || this.disposed) return;
++    void this.refresh(false).catch(() => {});
++  }
++
++  /** 刷新资料/余额/模型。force=true 用于显式刷新接口。网络失败保留旧缓存并写入 error。 */
++  async refresh(force = false): Promise<void> {
++    if (this.disposed || !this.token) return;
++    if (this.refreshTask) {
++      try {
++        await this.refreshTask;
++      } catch {
++        /* ignore */
++      }
++      if (!force || this.disposed || !this.token || this.refreshTask) return;
++      // 显式刷新即使在途任务属于旧登录/刚刚结束，也要再取一次最新数据。
++    }
++    const task = this.runRefresh(force).finally(() => {
++      if (this.refreshTask === task) this.refreshTask = null;
++    });
++    this.refreshTask = task;
++    await task;
++  }
++
++  private async runRefresh(force: boolean): Promise<void> {
++    const token = this.token;
++    if (!token || this.disposed) return;
++    const now = Date.now();
++    const needProfile = force || now - this.profileAt > this.options.profileTtlMs;
++    const needBalance = force || now - this.balanceAt > this.options.balanceTtlMs;
++    const needModels = force || now - this.modelsAt > this.options.modelsTtlMs;
++    if (!needProfile && !needBalance && !needModels) {
++      if (this.error && this.user) this.error = null;
++      return;
++    }
++    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
++    const [profileResult, balanceResult, modelsResult] = await Promise.allSettled([
++      needProfile ? this.fetchProfile(token, signal) : Promise.resolve(null),
++      needBalance ? this.fetchBalance(token, signal) : Promise.resolve(null),
++      needModels ? this.fetchModels(token, signal) : Promise.resolve(null),
++    ]);
++
++    if (this.disposed || this.token !== token) return;
++    if (this.lifetime.signal.aborted) return;
++
++    let unauthorized = false;
++    let failed = false;
++    if (needProfile) {
++      if (profileResult.status === "fulfilled") {
++        if (profileResult.value !== null) {
++          this.user = profileResult.value;
++          this.profileAt = Date.now();
++        }
++      } else if (profileResult.reason instanceof UnauthorizedError) unauthorized = true;
++      else failed = true;
++    }
++    if (needBalance) {
++      if (balanceResult.status === "fulfilled") {
++        if (balanceResult.value !== null) {
++          this.balance = balanceResult.value;
++          this.balanceAt = Date.now();
++        }
++      } else if (balanceResult.reason instanceof UnauthorizedError) unauthorized = true;
++      else failed = true;
++    }
++    if (needModels) {
++      if (modelsResult.status === "fulfilled") {
++        if (modelsResult.value !== null && modelsResult.value.length > 0) {
++          this.models = modelsResult.value;
++          this.modelsAt = Date.now();
++        } else failed = true;
++      } else if (modelsResult.reason instanceof UnauthorizedError) unauthorized = true;
++      else failed = true;
++    }
++
++    if (unauthorized) {
++      await this.expireSession("登录已失效，请重新登录。");
++      return;
++    }
++    if (this.token !== token || this.disposed) return;
++    this.error = failed ? "刷新 DeepSeek 账户信息失败，请稍后重试。" : null;
++  }
++
++  private async fetchProfile(token: string, signal: AbortSignal): Promise<UserProfile> {
++    const data = await this.accountRequest("/auth-api/v0/users/current", token, signal);
++    const user = projectUser(data);
++    if (!user) throw new Error("profile protocol");
++    return user;
++  }
++
++  private async fetchBalance(token: string, signal: AbortSignal): Promise<Balance> {
++    const data = await this.accountRequest("/api/v0/users/get_user_summary", token, signal);
++    if (!isRecord(data)) throw new Error("balance protocol");
++    return { normal: mapWallets(data.normal_wallets), bonus: mapWallets(data.bonus_wallets) };
++  }
++
++  private async fetchModels(token: string, signal: AbortSignal): Promise<ModelInfo[]> {
++    let response: Response;
++    try {
++      response = await fetch(`${this.options.apiOrigin}/models`, {
++        method: "GET",
++        redirect: "error",
++        signal,
++        headers: {
++          accept: "application/json",
++          "x-dsh-auth-token": token,
++          "x-deepseek-harness-user-id": this.harnessId,
++          ...clientIdentityHeaders(),
++          "user-agent": USER_AGENT,
++        },
++      });
++    } catch {
++      throw new Error("models network");
++    }
++    if (response.status === 401) {
++      await response.body?.cancel().catch(() => {});
++      throw new UnauthorizedError();
++    }
++    if (!response.ok) {
++      await response.body?.cancel().catch(() => {});
++      throw new Error("models http");
++    }
++    let body: any;
++    try {
++      body = await response.json();
++    } catch {
++      throw new Error("models protocol");
++    }
++    const rows = isRecord(body) && Array.isArray(body.data) ? body.data : null;
++    if (!rows) throw new Error("models protocol");
++    const models: ModelInfo[] = [];
++    const seen = new Set<string>();
++    for (const row of rows) {
++      if (!isRecord(row) || typeof row.id !== "string") continue;
++      const id = row.id.trim();
++      if (!id || seen.has(id)) continue;
++      // 与官方账号路由保持一致：目录里声明了能力但未声明 anthropic_messages
++      // 的模型不能走 /anthropic Messages（选到它只会在上游得到 400）。旧版/
++      // 测试目录没有 api_capabilities 字段时保持兼容，不据此过滤。
++      if (row.api_capabilities !== undefined && row.api_capabilities !== null) {
++        if (!isRecord(row.api_capabilities) || !isRecord(row.api_capabilities.anthropic_messages)) continue;
++      }
++      if (Array.isArray(row.output_modalities) && !row.output_modalities.includes("text")) continue;
++      seen.add(id);
++      const name = typeof row.name === "string" && row.name.trim() ? row.name.trim() : id;
++      models.push({ id, name });
++    }
++    if (models.length === 0) throw new Error("models empty");
++    return models;
++  }
++
++  /** 本地 /v1/models 使用：未登录返回 signedIn=false；否则返回（可能刚刷新过的）模型列表。 */
++  async modelsForProxy(): Promise<{ signedIn: boolean; models: ModelInfo[] }> {
++    if (!this.token) return { signedIn: false, models: defaultModels() };
++    try {
++      await this.refresh(false);
++    } catch {
++      /* 网络失败时退回缓存/默认列表 */
++    }
++    return { signedIn: this.token !== null, models: this.currentModels() };
++  }
++
++  private async accountRequest(path: string, token: string, signal: AbortSignal): Promise<any> {
++    let response: Response;
++    try {
++      response = await fetch(`${this.options.platformOrigin}${path}`, {
++        method: "GET",
++        redirect: "error",
++        signal,
++        headers: {
++          accept: "application/json",
++          "x-dsh-auth-token": token,
++          ...clientMetadataHeaders(),
++          "user-agent": USER_AGENT,
++        },
++      });
++    } catch {
++      throw new Error("account network");
++    }
++    if (response.status === 401) {
++      await response.body?.cancel().catch(() => {});
++      throw new UnauthorizedError();
++    }
++    if (!response.ok) {
++      await response.body?.cancel().catch(() => {});
++      throw new Error("account http");
++    }
++    let payload: any;
++    try {
++      payload = await response.json();
++    } catch {
++      throw new Error("account protocol");
++    }
++    if (
++      isRecord(payload) &&
++      (payload.code === 40003 || (isRecord(payload.data) && payload.data.biz_code === 40003))
++    ) throw new UnauthorizedError();
++    if (!isRecord(payload) || payload.code !== 0 || !isRecord(payload.data) || payload.data.biz_code !== 0) {
++      throw new Error("account protocol");
++    }
++    return payload.data.biz_data;
++  }
++
++  private async platformPostJson(
++    path: string,
++    body: Record<string, unknown> | undefined,
++    options: { signal: AbortSignal; token?: string },
++  ): Promise<any> {
++    const headers: Record<string, string> = {
++      accept: "application/json",
++      "user-agent": USER_AGENT,
++      ...clientMetadataHeaders(),
++    };
++    if (body !== undefined) headers["content-type"] = "application/json";
++    if (options.token) headers["x-dsh-auth-token"] = options.token;
++    let response: Response;
++    try {
++      response = await fetch(`${this.options.platformOrigin}${path}`, {
++        method: "POST",
++        redirect: "error",
++        signal: options.signal,
++        headers,
++        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
++      });
++    } catch {
++      throw new PlatformRequestError("network");
++    }
++    if (response.status === 401 && options.token) {
++      await response.body?.cancel().catch(() => {});
++      throw new UnauthorizedError();
++    }
++    if (!response.ok) {
++      await response.body?.cancel().catch(() => {});
++      throw new PlatformRequestError("http", response.status);
++    }
++    let payload: any;
++    try {
++      payload = await response.json();
++    } catch {
++      throw new PlatformRequestError("protocol", response.status);
++    }
++    if (
++      options.token && isRecord(payload) &&
++      (payload.code === 40003 || (isRecord(payload.data) && payload.data.biz_code === 40003))
++    ) throw new UnauthorizedError();
++    if (!isRecord(payload) || payload.code !== 0 || !isRecord(payload.data) || payload.data.biz_code !== 0) {
++      const bizCode = isRecord(payload) && isRecord(payload.data) && typeof payload.data.biz_code === "number"
++        ? payload.data.biz_code
++        : null;
++      throw new PlatformRequestError("business", response.status, bizCode);
++    }
++    return payload.data.biz_data;
++  }
++
++  /** 上游推理/账户接口返回 401：仅当 token 仍是当前凭据时清除会话。 */
++  async rejectToken(token: string, message: string): Promise<void> {
++    if (!token || this.token !== token) return;
++    await this.expireSession(message);
++  }
++
++  private async expireSession(message: string): Promise<void> {
++    this.authSeq += 1;
++    if (this.startController) {
++      try {
++        this.startController.abort();
++      } catch {
++        /* ignore */
++      }
++      this.startController = null;
++    }
++    this.starting = false;
++    this.dropAttempt(true);
++    this.token = null;
++    this.issuer = null;
++    this.accountApiOrigin = null;
++    this.user = null;
++    this.balance = { normal: [], bonus: [] };
++    this.models = defaultModels();
++    this.profileAt = 0;
++    this.balanceAt = 0;
++    this.modelsAt = 0;
++    this.error = message;
++    try {
++      await this.persist();
++    } catch {
++      this.logger.warn?.("清理 DeepSeek 凭据时写入失败，请检查账号数据目录。");
++    }
++  }
++
++  private dropAttempt(remoteCancel: boolean): void {
++    const attempt = this.attempt;
++    this.attempt = null;
++    if (!attempt) return;
++    if (attempt.timer) clearTimeout(attempt.timer);
++    try {
++      attempt.controller.abort();
++    } catch {
++      /* ignore */
++    }
++    if (remoteCancel) this.bestEffortCancel(attempt.authorizeId, attempt.verifier);
++  }
++
++  private bestEffortCancel(authorizeId: string, verifier: string): void {
++    if (!authorizeId || this.disposed) return;
++    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(5_000)]);
++    void this.platformPostJson("/auth-api/v0/dsh/auth_cancel", { authorize_id: authorizeId, code_verifier: verifier }, { signal })
++      .catch(() => {});
++  }
++
++  /**
++   * 发起 OAuth 登录（PKCE S256）。重复调用会取消旧 attempt。
++   * 返回 authorizeUrl 与 ISO 8601 的 expiresAt（约 10 分钟内有效）。
++   */
++  async startAuth(): Promise<{ authorizeUrl: string; expiresAt: string }> {
++    if (this.disposed) throw new Error("账号服务已停止运行");
++    if (!this.proxyPort) throw new Error("本地代理尚未就绪，请稍后重试");
++
++    // 取消旧的 attempt / 进行中的 start。
++    this.authSeq += 1;
++    if (this.startController) {
++      try {
++        this.startController.abort();
++      } catch {
++        /* ignore */
++      }
++      this.startController = null;
++    }
++    this.starting = false;
++    this.dropAttempt(true);
++
++    const seq = this.authSeq;
++    const verifier = randomBytes(32).toString("base64url");
++    const state = randomBytes(32).toString("base64url");
++    const challenge = createHash("sha256").update(verifier).digest("base64url");
++    const redirectUri = `http://127.0.0.1:${this.proxyPort}/oauth/callback`;
++    const controller = new AbortController();
++    this.startController = controller;
++    this.starting = true;
++    const signal = AbortSignal.any([controller.signal, this.lifetime.signal, AbortSignal.timeout(20_000)]);
++
++    let biz: any;
++    try {
++      biz = await this.platformPostJson("/auth-api/v0/dsh/auth_init", {
++        code_challenge: challenge,
++        code_challenge_method: "S256",
++        state,
++        redirect_uri: redirectUri,
++        locale: "zh_CN",
++        login_source: "web",
++      }, { signal });
++    } catch (error) {
++      if (this.startController === controller) this.startController = null;
++      if (seq !== this.authSeq || controller.signal.aborted || this.disposed) {
++        throw new Error("登录请求已取消");
++      }
++      this.starting = false;
++      const failure = platformFailure(error);
++      this.logger.warn?.("DeepSeek 登录初始化失败", failure);
++      this.error = failure.kind === "network"
++        ? "无法连接 DeepSeek 登录服务，请检查网络后重试。"
++        : "DeepSeek 登录服务返回异常，请稍后重试。";
++      throw new Error(this.error);
++    }
++    if (this.startController === controller) this.startController = null;
++
++    if (seq !== this.authSeq || controller.signal.aborted || this.disposed) {
++      const abortedId = isRecord(biz) && typeof biz.authorize_id === "string" ? biz.authorize_id : "";
++      if (abortedId) this.bestEffortCancel(abortedId, verifier);
++      this.starting = seq === this.authSeq ? false : this.starting;
++      throw new Error("登录请求已取消");
++    }
++
++    const authorizeUrlRaw = biz?.authorize_url;
++    const authorizeId = biz?.authorize_id;
++    const expiresIn = biz?.expires_in;
++    let parsed: URL | null = null;
++    try {
++      if (typeof authorizeUrlRaw === "string") parsed = new URL(authorizeUrlRaw);
++    } catch {
++      parsed = null;
++    }
++    const validAuthorize = parsed !== null &&
++      !parsed.username && !parsed.password &&
++      parsed.origin === this.options.platformOrigin &&
++      parsed.pathname === "/dsh/authorize";
++    if (!validAuthorize || typeof authorizeId !== "string" || !authorizeId || authorizeId.length > 512 ||
++        typeof expiresIn !== "number" || !Number.isFinite(expiresIn) || expiresIn <= 0) {
++      this.starting = false;
++      this.error = "DeepSeek 登录服务返回了无效响应，请稍后重试。";
++      throw new Error(this.error);
++    }
++
++    const now = Date.now();
++    const expiresAt = Math.min(now + LOGIN_ATTEMPT_MAX_MS, now + Math.max(1, Math.min(expiresIn, 86_400)) * 1000);
++    const attempt: AuthAttempt = {
++      verifier,
++      state,
++      redirectUri,
++      authorizeId,
++      authorizeUrl: parsed!.href,
++      expiresAt,
++      phase: "waiting",
++      controller: new AbortController(),
++      timer: null,
++    };
++    attempt.timer = setTimeout(() => {
++      if (this.attempt !== attempt) return;
++      this.attempt = null;
++      try {
++        attempt.controller.abort();
++      } catch {
++        /* ignore */
++      }
++      this.error = "登录请求已过期，请重新发起登录。";
++    }, Math.max(0, expiresAt - now));
++    attempt.timer.unref?.();
++
++    this.starting = false;
++    this.attempt = attempt;
++    this.error = null;
++    return { authorizeUrl: parsed!.href, expiresAt: new Date(expiresAt).toISOString() };
++  }
++
++  /** 取消当前登录尝试（幂等）。 */
++  cancelAuth(): void {
++    this.authSeq += 1;
++    if (this.startController) {
++      try {
++        this.startController.abort();
++      } catch {
++        /* ignore */
++      }
++      this.startController = null;
++    }
++    this.starting = false;
++    this.dropAttempt(true);
++    this.error = null;
++  }
++
++  /** 浏览器拒绝授权（回调带 error 参数）且 state 匹配当前尝试时取消它。 */
++  cancelIfState(state: string, message: string): void {
++    const attempt = this.attempt;
++    if (attempt && state && safeEqualStrings(state, attempt.state)) {
++      this.dropAttempt(false);
++      this.error = message;
++    }
++  }
++
++  /**
++   * 处理 /oauth/callback 的 code + state：校验 state/有效期，兑换 token 并持久化。
++   * 返回值供代理渲染成功/失败 HTML 页面。
++   */
++  async exchangeAuthorization(code: string, state: string): Promise<CallbackResult> {
++    const attempt = this.attempt;
++    if (!attempt) {
++      return { ok: false, status: 400, message: "登录请求不存在或已失效，请回到 WhaleLife 重新发起登录。" };
++    }
++    if (attempt.phase !== "waiting") {
++      return { ok: false, status: 409, message: "登录请求正在处理或已失效，请勿重复打开回调页面。" };
++    }
++    if (!safeEqualStrings(state, attempt.state)) {
++      return { ok: false, status: 400, message: "登录校验失败（state 不匹配），请回到 WhaleLife 重新发起登录。" };
++    }
++    if (Date.now() > attempt.expiresAt) {
++      this.dropAttempt(false);
++      this.error = "登录请求已过期，请重新发起登录。";
++      return { ok: false, status: 410, message: "登录请求已过期，请回到 WhaleLife 重新发起登录。" };
++    }
++
++    attempt.phase = "exchanging";
++    if (attempt.timer) clearTimeout(attempt.timer);
++    const signal = AbortSignal.any([attempt.controller.signal, this.lifetime.signal, AbortSignal.timeout(25_000)]);
++
++    let biz: any;
++    try {
++      biz = await this.platformPostJson("/auth-api/v0/dsh/auth_exchange", {
++        code,
++        code_verifier: attempt.verifier,
++        redirect_uri: attempt.redirectUri,
++        device_id: this.deviceId,
++        device_model: `${platform()}-${arch()}`,
++        os_version: `${platform()} ${release()}`,
++      }, { signal });
++    } catch (error) {
++      const current = this.attempt === attempt;
++      if (current) this.attempt = null;
++      if (this.disposed) return { ok: false, status: 503, message: "账号服务正在停止，登录未完成。" };
++      if (!current || attempt.controller.signal.aborted) {
++        return { ok: false, status: 409, message: "登录请求已取消，请回到 WhaleLife 重新发起登录。" };
++      }
++      const failure = platformFailure(error);
++      this.logger.warn?.("DeepSeek 授权码兑换失败", failure);
++      if (failure.kind === "network") {
++        this.error = "无法连接 DeepSeek 登录服务，请检查网络后重试。";
++      } else if (failure.kind === "business" && failure.bizCode === 1) {
++        this.error = "登录授权码无效或已过期，请重新发起登录。";
++      } else {
++        this.error = "登录授权码兑换失败，请重新发起登录。";
++      }
++      return { ok: false, status: 502, message: this.error };
++    }
++
++    if (Date.now() > attempt.expiresAt) {
++      if (this.attempt === attempt) this.attempt = null;
++      this.error = "登录请求已过期，请重新发起登录。";
++      return { ok: false, status: 410, message: this.error };
++    }
++
++    const token = biz?.token;
++    if (!validToken(token)) {
++      if (this.attempt === attempt) this.attempt = null;
++      this.error = "DeepSeek 登录服务返回了无效的凭据，请重新发起登录。";
++      return { ok: false, status: 502, message: this.error };
++    }
++    if (this.attempt !== attempt || attempt.controller.signal.aborted || this.disposed) {
++      return { ok: false, status: 409, message: "登录请求已取消，请回到 WhaleLife 重新发起登录。" };
++    }
++
++    this.attempt = null;
++    const previous = {
++      token: this.token,
++      issuer: this.issuer,
++      accountApiOrigin: this.accountApiOrigin,
++      user: this.user,
++      balance: this.balance,
++      models: this.models,
++      profileAt: this.profileAt,
++      balanceAt: this.balanceAt,
++      modelsAt: this.modelsAt,
++      error: this.error,
++    };
++    this.token = token;
++    this.issuer = this.options.platformOrigin;
++    this.accountApiOrigin = this.options.apiOrigin;
++    this.user = projectUser(biz?.user);
++    this.balance = { normal: [], bonus: [] };
++    this.models = defaultModels();
++    this.profileAt = this.user ? Date.now() : 0;
++    this.balanceAt = 0;
++    this.modelsAt = 0;
++    this.error = null;
++
++    try {
++      await this.persist();
++    } catch {
++      this.token = previous.token;
++      this.issuer = previous.issuer;
++      this.accountApiOrigin = previous.accountApiOrigin;
++      this.user = previous.user;
++      this.balance = previous.balance;
++      this.models = previous.models;
++      this.profileAt = previous.profileAt;
++      this.balanceAt = previous.balanceAt;
++      this.modelsAt = previous.modelsAt;
++      this.error = "保存 DeepSeek 登录信息失败，请检查账号数据目录权限。";
++      return { ok: false, status: 500, message: this.error };
++    }
++
++    this.startBackgroundRefresh();
++    return { ok: true };
++  }
++
++  /** 退出登录：先清本地并持久化，再尽力通知平台注销（失败不影响结果）。 */
++  async logout(): Promise<void> {
++    const token = this.token;
++    this.authSeq += 1;
++    if (this.startController) {
++      try {
++        this.startController.abort();
++      } catch {
++        /* ignore */
++      }
++      this.startController = null;
++    }
++    this.starting = false;
++    this.dropAttempt(true);
++    this.token = null;
++    this.issuer = null;
++    this.accountApiOrigin = null;
++    this.user = null;
++    this.balance = { normal: [], bonus: [] };
++    this.models = defaultModels();
++    this.profileAt = 0;
++    this.balanceAt = 0;
++    this.modelsAt = 0;
++    this.error = null;
++    await this.persist();
++    if (token) {
++      try {
++        const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(LOGOUT_TIMEOUT_MS)]);
++        const response = await fetch(`${this.options.platformOrigin}/auth-api/v0/users/logout`, {
++          method: "POST",
++          redirect: "error",
++          signal,
++          headers: {
++            accept: "application/json",
++            "x-dsh-auth-token": token,
++            "user-agent": USER_AGENT,
++            ...clientMetadataHeaders(),
++          },
++        });
++        await response.body?.cancel().catch(() => {});
++      } catch {
++        /* 本地已清理；远端注销失败忽略 */
++      }
++    }
++  }
++
++  private persist(): Promise<void> {
++    const snapshot: Record<string, any> = {
++      version: 1,
++      deviceId: this.deviceId,
++      harnessUserId: this.harnessId,
++    };
++    if (this.token) {
++      snapshot.token = this.token;
++      snapshot.issuer = this.issuer;
++      snapshot.apiOrigin = this.accountApiOrigin;
++      snapshot.user = this.user;
++      snapshot.savedAt = new Date().toISOString();
++    }
++    const write = this.saveChain.catch(() => {}).then(() => this.config.save(ACCOUNT_FILE, snapshot));
++    this.saveChain = write.catch(() => {});
++    return write;
++  }
++
++  /** 插件停止：中止登录尝试与在途账户请求；保留磁盘凭据。 */
++  dispose(): void {
++    if (this.disposed) return;
++    this.disposed = true;
++    this.authSeq += 1;
++    if (this.startController) {
++      try {
++        this.startController.abort();
++      } catch {
++        /* ignore */
++      }
++      this.startController = null;
++    }
++    this.starting = false;
++    const attempt = this.attempt;
++    this.attempt = null;
++    if (attempt) {
++      if (attempt.timer) clearTimeout(attempt.timer);
++      try {
++        attempt.controller.abort();
++      } catch {
++        /* ignore */
++      }
++    }
++    try {
++      this.lifetime.abort();
++    } catch {
++      /* ignore */
++    }
++  }
++}
+diff --git a/core/deepseek-account/config.ts b/core/deepseek-account/config.ts
+new file mode 100644
+index 0000000..a64a194
+--- /dev/null
++++ b/core/deepseek-account/config.ts
+@@ -0,0 +1,126 @@
++/*! DeepSeek 账号配置与常量。默认只使用 DeepSeek 官方源；环境变量覆盖仅用于开发/测试。 */
++
++export const DEFAULT_PLATFORM_ORIGIN = "https://platform.deepseek.com";
++export const DEFAULT_API_ORIGIN = "https://api.deepseek.com";
++export const TOP_UP_URL = "https://platform.deepseek.com/top_up";
++export const USAGE_URL = "https://platform.deepseek.com/usage";
++export const USER_AGENT = "WhaleLife-DeepSeekAccount/0.1.1";
++export const DEFAULT_PROXY_PORT = 9275;
++
++/**
++ * 官方 DSH 账号协议要求的客户端身份头。
++ *
++ * DeepSeek Platform 的 auth_exchange 会在缺少 x-client-platform 时返回
++ * HTTP 422（detail: header.x-client-platform），账号 token 的推理与模型接口
++ * 也由官方客户端携带 x-client-platform / x-client-version。缺少这些头时，
++ * 登录兑换会直接失败，推理接口可能返回没有错误体的 HTTP 400。
++ * 取值与官方 DSH 0.3 账号客户端一致；desktopPlatform 为空时平台标识是 web。
++ */
++export const CLIENT_PLATFORM = "web";
++export const CLIENT_VERSION = "0.3.0-rc.2";
++export const CLIENT_LOCALE = "zh_CN";
++
++/** 推理与模型接口携带的两个客户端身份头（与官方 resolveRequestCredential 一致）。 */
++export function clientIdentityHeaders(
++  platform: string = CLIENT_PLATFORM,
++  version: string = CLIENT_VERSION,
++): Record<string, string> {
++  return { "x-client-platform": platform, "x-client-version": version };
++}
++
++/** Platform 登录/资料接口携带的五个客户端身份头（与官方 platformClientHeaders 一致）。 */
++export function clientMetadataHeaders(now: Date = new Date()): Record<string, string> {
++  let offsetSeconds = 0;
++  try {
++    offsetSeconds = -now.getTimezoneOffset() * 60;
++  } catch {
++    offsetSeconds = 0;
++  }
++  return {
++    "x-client-bundle-id": "",
++    ...clientIdentityHeaders(),
++    "x-client-locale": CLIENT_LOCALE,
++    "x-client-timezone-offset": String(offsetSeconds),
++  };
++}
++
++export type ModelInfo = { id: string; name: string };
++export type Effort = "off" | "low" | "high" | "max";
++
++export type PluginOptions = {
++  platformOrigin: string;
++  apiOrigin: string;
++  preferredPort: number;
++  thinkingEnabled: boolean;
++  effort: Effort;
++  profileTtlMs: number;
++  balanceTtlMs: number;
++  modelsTtlMs: number;
++};
++
++export const DEFAULT_MODELS: readonly ModelInfo[] = Object.freeze([
++  Object.freeze({ id: "deepseek-flash", name: "DeepSeek-V4.1-Flash" }),
++  Object.freeze({ id: "deepseek-v4-pro", name: "DeepSeek-V4-Pro" }),
++]);
++
++export function defaultModels(): ModelInfo[] {
++  return DEFAULT_MODELS.map((model) => ({ ...model }));
++}
++
++/**
++ * 规范化并校验 Platform / API 源。
++ * 只接受 HTTPS；HTTP 仅允许本机回环地址（供 mock 测试使用）。不允许凭据、路径、查询串或片段。
++ */
++export function normalizeOrigin(value: unknown, label: string): string {
++  if (typeof value !== "string" || !value.trim()) throw new Error(`${label} 必须是非空字符串`);
++  let url: URL;
++  try {
++    url = new URL(value.trim());
++  } catch {
++    throw new Error(`${label} 不是有效的 URL`);
++  }
++  if (url.username || url.password) throw new Error(`${label} 不能包含用户名或密码`);
++  if (url.pathname !== "/" || url.search || url.hash) throw new Error(`${label} 必须是纯源（origin），不能带路径、查询串或片段`);
++  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
++  if (url.protocol === "https:") return url.origin;
++  if (url.protocol === "http:" && loopback) return url.origin;
++  throw new Error(`${label} 必须是 HTTPS 源（仅本机回环地址允许 HTTP）`);
++}
++
++function normalizePort(value: unknown): number {
++  if (typeof value !== "string" || !/^\d+$/.test(value.trim())) return DEFAULT_PROXY_PORT;
++  const port = Number(value.trim());
++  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_PROXY_PORT;
++}
++
++function normalizeEffort(value: unknown): Effort {
++  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
++  if (raw === "off" || raw === "low" || raw === "high" || raw === "max") return raw;
++  return "high";
++}
++
++export function readOptions(env: Record<string, string | undefined> = process.env): PluginOptions {
++  const platformOrigin = normalizeOrigin(
++    env.OHWHALE_DEEPSEEK_PLATFORM_ORIGIN?.trim() || DEFAULT_PLATFORM_ORIGIN,
++    "OHWHALE_DEEPSEEK_PLATFORM_ORIGIN",
++  );
++  const apiOrigin = normalizeOrigin(
++    env.OHWHALE_DEEPSEEK_API_ORIGIN?.trim() || DEFAULT_API_ORIGIN,
++    "OHWHALE_DEEPSEEK_API_ORIGIN",
++  );
++  const effort = normalizeEffort(env.OHWHALE_DEEPSEEK_EFFORT);
++  const thinkingRaw = typeof env.OHWHALE_DEEPSEEK_THINKING === "string"
++    ? env.OHWHALE_DEEPSEEK_THINKING.trim().toLowerCase()
++    : "";
++  const thinkingEnabled = !(thinkingRaw === "disabled" || thinkingRaw === "off" || thinkingRaw === "false" || thinkingRaw === "0");
++  return {
++    platformOrigin,
++    apiOrigin,
++    preferredPort: normalizePort(env.OHWHALE_DEEPSEEK_PROXY_PORT),
++    thinkingEnabled,
++    effort,
++    profileTtlMs: 10_000,
++    balanceTtlMs: 10_000,
++    modelsTtlMs: 300_000,
++  };
++}
+diff --git a/core/deepseek-account/index.ts b/core/deepseek-account/index.ts
+new file mode 100644
+index 0000000..3c04938
+--- /dev/null
++++ b/core/deepseek-account/index.ts
+@@ -0,0 +1,21 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 原生 DeepSeek 账号模块入口。核心在 index.ts 中直接装配，不经过插件 runtime。
++ */
++export { AccountService } from "./account.ts";
++export type { AccountStatus, CallbackResult, UserProfile, Wallet, Balance } from "./account.ts";
++export { ProxyServer } from "./proxy.ts";
++export { DeepseekAccountStore } from "./store.ts";
++export { migrateDeepseekAccount } from "./migrate.ts";
++export {
++  DEFAULT_API_ORIGIN,
++  DEFAULT_PLATFORM_ORIGIN,
++  DEFAULT_PROXY_PORT,
++  readOptions,
++  defaultModels,
++  clientIdentityHeaders,
++  clientMetadataHeaders,
++} from "./config.ts";
++export { handleDeepseekAccountRequest, DEEPSEEK_ACCOUNT_ROUTE_PREFIX } from "./routes.ts";
+diff --git a/core/deepseek-account/migrate.ts b/core/deepseek-account/migrate.ts
+new file mode 100644
+index 0000000..9c2a4d3
+--- /dev/null
++++ b/core/deepseek-account/migrate.ts
+@@ -0,0 +1,64 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 旧 DeepSeek 账号插件数据迁移：plugins/deepseek-account/data/account.json
++ * → config/deepseek-account/account.json；随后清理旧插件目录。
++ */
++import { constants } from "node:fs";
++import { copyFile, lstat, mkdir, rm, stat } from "node:fs/promises";
++import { resolve } from "node:path";
++
++type Logger = {
++  info?: (message: string, extra?: unknown) => void;
++  warn?: (message: string, extra?: unknown) => void;
++};
++
++const isFile = (path: string) => stat(path).then((info) => info.isFile()).catch(() => false);
++
++/**
++ * 每次启动检查一次旧插件目录。
++ * - 旧凭据存在且原生凭据不存在时先复制（只读旧文件，不修改它）。
++ * - 复制失败时保留旧目录，绝不丢失 token/deviceId/harnessUserId。
++ * - 原生凭据已存在或旧目录没有凭据时，直接清理旧插件目录，确保旧插件不再被扫描。
++ */
++export async function migrateDeepseekAccount(root: string, logger: Logger = {}): Promise<void> {
++  const oldDirectory = resolve(root, "plugins", "deepseek-account");
++  const oldAccount = resolve(oldDirectory, "data", "account.json");
++  const nativeDirectory = resolve(root, "config", "deepseek-account");
++  const nativeAccount = resolve(nativeDirectory, "account.json");
++
++  let present = false;
++  try {
++    await lstat(oldDirectory);
++    present = true;
++  } catch (error: any) {
++    if (error?.code !== "ENOENT")
++      logger.warn?.("检查旧 DeepSeek 账号插件目录失败", { error });
++  }
++  if (!present) return;
++
++  let copied = false;
++  if (await isFile(oldAccount) && !(await isFile(nativeAccount))) {
++    try {
++      await mkdir(nativeDirectory, { recursive: true });
++      await copyFile(oldAccount, nativeAccount, constants.COPYFILE_EXCL);
++      copied = true;
++      logger.info?.("已迁移 DeepSeek 账号数据到核心配置目录");
++    } catch (error: any) {
++      // 只有原生凭据此刻确实是文件（并发启动已写好）才允许继续清理旧目录；
++      // 目标被目录等占据时保留旧目录，绝不丢失凭据。
++      if (!(error?.code === "EEXIST" && await isFile(nativeAccount))) {
++        logger.warn?.("迁移 DeepSeek 账号数据失败，保留旧插件目录与凭据", { error });
++        return;
++      }
++    }
++  }
++
++  try {
++    await rm(oldDirectory, { recursive: true, force: true, maxRetries: 2 });
++    logger.info?.("已清理旧 DeepSeek 账号插件目录", { copied });
++  } catch (error) {
++    logger.warn?.("清理旧 DeepSeek 账号插件目录失败", { error });
++  }
++}
+diff --git a/core/deepseek-account/proxy.ts b/core/deepseek-account/proxy.ts
+new file mode 100644
+index 0000000..4693b5c
+--- /dev/null
++++ b/core/deepseek-account/proxy.ts
+@@ -0,0 +1,670 @@
++/*! 本地回环代理：OAuth 回调 + OpenAI 兼容 /v1/chat/completions、/v1/models。
++ *
++ * 仅监听 127.0.0.1；只向配置的 DeepSeek Platform / API 源发送 token（默认官方源，
++ * 环境变量覆盖仅用于开发/测试）。请求一律 redirect:"error"，避免凭据被重定向到其它源。
++ */
++
++import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
++import type { Socket } from "node:net";
++import { randomBytes, randomUUID } from "node:crypto";
++import type { AccountService } from "./account.ts";
++import type { PluginOptions } from "./config.ts";
++import { USER_AGENT, clientIdentityHeaders } from "./config.ts";
++import {
++  AnthropicTranslator,
++  CompletionCollector,
++  ConversionError,
++  convertChatRequest,
++  createAnthropicSseParser,
++  resolveThinking,
++  withoutThinking,
++} from "./translate.ts";
++import type { ThinkingSettings } from "./translate.ts";
++
++const MAX_BODY_BYTES = 32 * 1024 * 1024;
++const CALLBACK_BODY_LIMIT = 8 * 1024;
++const UPSTREAM_HEADERS_TIMEOUT_MS = 90_000;
++
++type Logger = { info?: (message: string, extra?: unknown) => void; warn?: (message: string, extra?: unknown) => void };
++
++class HttpError extends Error {
++  status: number;
++  type: string;
++  code: string | null;
++  constructor(status: number, message: string, type = "invalid_request_error", code: string | null = null) {
++    super(message);
++    this.name = "HttpError";
++    this.status = status;
++    this.type = type;
++    this.code = code;
++  }
++}
++
++const isRecord = (value: unknown): value is Record<string, any> =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++
++function escapeHtml(value: string): string {
++  return value
++    .replace(/&/g, "&amp;")
++    .replace(/</g, "&lt;")
++    .replace(/>/g, "&gt;")
++    .replace(/"/g, "&quot;")
++    .replace(/'/g, "&#39;");
++}
++
++function jsonHeaders(extra: Record<string, string> = {}): Record<string, string> {
++  return {
++    "Content-Type": "application/json; charset=utf-8",
++    "Cache-Control": "no-store",
++    "X-Content-Type-Options": "nosniff",
++    ...extra,
++  };
++}
++
++function sendJson(res: ServerResponse, status: number, value: unknown): void {
++  if (res.headersSent || res.writableEnded || res.destroyed) return;
++  res.writeHead(status, jsonHeaders());
++  res.end(JSON.stringify(value));
++}
++
++function openAiErrorBody(message: string, type: string, code: string | null, param: string | null = null): Record<string, any> {
++  return { error: { message, type, param, code } };
++}
++
++function sendOpenAiError(
++  res: ServerResponse,
++  status: number,
++  message: string,
++  type = "invalid_request_error",
++  code: string | null = null,
++): void {
++  sendJson(res, status, openAiErrorBody(message, type, code));
++}
++
++function htmlHeaders(nonce: string): Record<string, string> {
++  return {
++    "Content-Type": "text/html; charset=utf-8",
++    "Cache-Control": "no-store",
++    "Referrer-Policy": "no-referrer",
++    "X-Content-Type-Options": "nosniff",
++    "Content-Security-Policy":
++      `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
++  };
++}
++
++function resultPage(success: boolean, message: string): { title: string; heading: string; body: string; script: string } {
++  const title = success ? "登录成功" : "登录失败";
++  const heading = success ? "登录成功" : "登录失败";
++  const body = success
++    ? `${message} 若页面没有自动关闭，请手动关闭此标签页并返回 WhaleLife。`
++    : `${message} 若页面没有自动关闭，请手动关闭此标签页并返回 WhaleLife。`;
++  return {
++    title,
++    heading,
++    body,
++    script: `setTimeout(function(){try{window.close();}catch(error){}},${success ? 200 : 600});`,
++  };
++}
++
++function sendHtmlPage(res: ServerResponse, status: number, success: boolean, message: string): void {
++  if (res.headersSent || res.writableEnded || res.destroyed) return;
++  const nonce = randomBytes(16).toString("base64url");
++  const page = resultPage(success, message);
++  const html = [
++    "<!doctype html>",
++    '<html lang="zh-CN"><head><meta charset="utf-8">',
++    '<meta name="viewport" content="width=device-width,initial-scale=1">',
++    `<title>${page.title}</title>`,
++    `<style nonce="${nonce}">`,
++    "html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#f3f6f8;color:#17252e;font:15px/1.7 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif}",
++    "main{max-width:420px;margin:24px;padding:34px 30px;border-radius:18px;background:#fff;border:1px solid #dbe3e7;box-shadow:0 14px 36px rgba(23,37,46,.08);text-align:center}",
++    "h1{font-size:22px;margin:0 0 12px}p{margin:0;color:#51626d;word-break:break-word}",
++    `.dot{width:46px;height:46px;border-radius:50%;margin:0 auto 16px;display:grid;place-items:center;font-size:24px;background:${success ? "#e3f5ef" : "#fdeaea"};color:${success ? "#157f62" : "#b73b3b"}}`,
++    "</style></head><body><main>",
++    `<div class="dot" aria-hidden="true">${success ? "✓" : "!"}</div>`,
++    `<h1>${page.heading}</h1>`,
++    `<p>${escapeHtml(page.body)}</p>`,
++    "</main>",
++    `<script nonce="${nonce}">${page.script}</script>`,
++    "</body></html>",
++  ].join("");
++  res.writeHead(status, htmlHeaders(nonce));
++  res.end(html);
++}
++
++function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
++  return new Promise((resolve, reject) => {
++    const chunks: Buffer[] = [];
++    let size = 0;
++    let settled = false;
++    const fail = (status: number, message: string, code: string) => {
++      if (settled) return;
++      settled = true;
++      reject(new HttpError(status, message, "invalid_request_error", code));
++    };
++    req.on("data", (chunk: Buffer | string) => {
++      if (settled) return;
++      const part = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
++      size += part.byteLength;
++      if (size > limit) {
++        fail(413, "请求体过大。", "payload_too_large");
++        req.resume();
++        return;
++      }
++      chunks.push(part);
++    });
++    req.on("end", () => {
++      if (settled) return;
++      settled = true;
++      resolve(Buffer.concat(chunks));
++    });
++    req.on("error", () => fail(400, "读取请求体失败。", "invalid_request"));
++    req.on("aborted", () => fail(400, "请求已取消。", "request_aborted"));
++  });
++}
++
++function hostAllowed(hostHeader: string | undefined, port: number): boolean {
++  if (!hostHeader) return true;
++  const match = /^(\[[^\]]+\]|[^:]+)(?::(\d+))?$/.exec(hostHeader.trim().toLowerCase());
++  if (!match) return false;
++  if (!["127.0.0.1", "localhost", "[::1]"].includes(match[1])) return false;
++  if (match[2] !== undefined && Number(match[2]) !== port) return false;
++  return true;
++}
++
++function mapUpstreamError(status: number, rawText: string): { status: number; message: string; type: string; code: string | null } {
++  let parsed: any = null;
++  try {
++    parsed = JSON.parse(rawText);
++  } catch {
++    parsed = null;
++  }
++  const source = isRecord(parsed) ? (isRecord(parsed.error) ? parsed.error : parsed) : {};
++  const detail = typeof source.message === "string" && source.message.trim() ? source.message.trim().slice(0, 1500) : "";
++  const upstreamCode = typeof source.code === "string" && source.code ? source.code.slice(0, 80) : null;
++  if (status === 400 || status === 404 || status === 422) {
++    return {
++      status,
++      message: detail || (status === 404 ? "DeepSeek 上游模型或接口不存在。" : "DeepSeek 上游拒绝了请求参数。"),
++      type: "invalid_request_error",
++      code: upstreamCode ?? "invalid_request",
++    };
++  }
++  if (status === 402) {
++    return { status: 402, message: detail || "DeepSeek 账户余额不足，请充值后重试。", type: "insufficient_quota", code: upstreamCode ?? "insufficient_quota" };
++  }
++  if (status === 403) {
++    return { status: 403, message: detail || "DeepSeek 账号无权访问该模型或接口。", type: "permission_error", code: upstreamCode ?? "forbidden" };
++  }
++  if (status === 429) {
++    return { status: 429, message: detail || "DeepSeek 请求过于频繁，请稍后重试。", type: "rate_limit_error", code: upstreamCode ?? "rate_limit_exceeded" };
++  }
++  return {
++    status: 502,
++    message: detail && status >= 500 ? detail : "DeepSeek 上游服务暂时不可用，请稍后重试。",
++    type: "api_error",
++    code: upstreamCode ?? "upstream_error",
++  };
++}
++
++async function writeSseRaw(res: ServerResponse, text: string): Promise<boolean> {
++  if (res.destroyed || res.writableEnded) return false;
++  if (res.write(text)) return true;
++  await new Promise<void>((resolve) => {
++    const done = () => {
++      res.off("drain", done);
++      res.off("close", done);
++      resolve();
++    };
++    res.once("drain", done);
++    res.once("close", done);
++  });
++  return !res.destroyed && !res.writableEnded;
++}
++
++async function writeSseObject(res: ServerResponse, value: unknown): Promise<boolean> {
++  return writeSseRaw(res, `data: ${JSON.stringify(value)}\n\n`);
++}
++
++export class ProxyServer {
++  readonly options: PluginOptions;
++  readonly account: AccountService;
++  private logger: Logger;
++  private server: Server;
++  private sockets = new Set<Socket>();
++  private closed = false;
++  port = 0;
++
++  constructor(options: PluginOptions, account: AccountService, logger: Logger) {
++    this.options = options;
++    this.account = account;
++    this.logger = logger ?? {};
++    this.server = createServer((req, res) => {
++      void this.handle(req, res).catch((error) => {
++        if (res.headersSent) {
++          try {
++            res.end();
++          } catch {
++            /* ignore */
++          }
++          return;
++        }
++        if (error instanceof HttpError) {
++          sendOpenAiError(res, error.status, error.message, error.type, error.code);
++        } else {
++          this.logger.warn?.("DeepSeek 本地代理处理请求失败", { error: error instanceof Error ? error.message : String(error) });
++          sendOpenAiError(res, 500, "本地代理内部错误。", "api_error", "internal_error");
++        }
++      });
++    });
++    this.server.on("connection", (socket) => {
++      this.sockets.add(socket);
++      socket.on("close", () => this.sockets.delete(socket));
++    });
++  }
++
++  /** 优先 9275，被占用则顺序后延；全部占用时使用临时端口。 */
++  async start(): Promise<number> {
++    const candidates: number[] = [];
++    const preferred = this.options.preferredPort;
++    for (let port = preferred; port <= Math.min(65535, preferred + 9); port++) candidates.push(port);
++    candidates.push(0);
++    let lastError: any = null;
++    for (const port of candidates) {
++      try {
++        await new Promise<void>((resolve, reject) => {
++          const onError = (error: any) => {
++            this.server.off("listening", onListening);
++            reject(error);
++          };
++          const onListening = () => {
++            this.server.off("error", onError);
++            resolve();
++          };
++          this.server.once("error", onError);
++          this.server.once("listening", onListening);
++          this.server.listen(port, "127.0.0.1");
++        });
++        const address = this.server.address();
++        this.port = typeof address === "object" && address ? address.port : 0;
++        if (!this.port) throw new Error("未能获取本地代理监听端口");
++        this.account.setProxyPort(this.port);
++        this.logger.info?.(`DeepSeek 本地代理已监听 127.0.0.1:${this.port}`);
++        return this.port;
++      } catch (error: any) {
++        lastError = error;
++        if (!["EADDRINUSE", "EACCES"].includes(error?.code)) break;
++      }
++    }
++    throw new Error(`无法启动本地 DeepSeek 代理：${lastError?.code ?? lastError?.message ?? "未知错误"}`);
++  }
++
++  close(): void {
++    if (this.closed) return;
++    this.closed = true;
++    try {
++      this.server.close();
++    } catch {
++      /* ignore */
++    }
++    try {
++      (this.server as any).closeAllConnections?.();
++    } catch {
++      /* ignore */
++    }
++    for (const socket of this.sockets) {
++      try {
++        socket.destroy();
++      } catch {
++        /* ignore */
++      }
++    }
++    this.sockets.clear();
++  }
++
++  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
++    if (!hostAllowed(req.headers.host, this.port)) {
++      sendOpenAiError(res, 403, "仅允许通过本机回环地址访问本地代理。", "invalid_request_error", "forbidden_host");
++      return;
++    }
++    let url: URL;
++    try {
++      url = new URL(req.url ?? "/", "http://127.0.0.1");
++    } catch {
++      sendOpenAiError(res, 400, "请求地址无效。", "invalid_request_error", "invalid_url");
++      return;
++    }
++    const pathname = url.pathname;
++    if (pathname === "/oauth/callback") return this.handleCallback(req, res, url);
++    if (pathname === "/v1/chat/completions") return this.handleChat(req, res);
++    if (pathname === "/v1/models") return this.handleModels(req, res);
++    sendOpenAiError(res, 404, "接口不存在。", "invalid_request_error", "not_found");
++  }
++
++  private async handleCallback(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
++    if (req.method !== "GET") {
++      sendHtmlPage(res, 405, false, "回调地址仅支持 GET 请求。");
++      return;
++    }
++    // 回调不需要请求体；排空很小的请求体，避免连接挂起。
++    if (!req.readableEnded) {
++      try {
++        await readBody(req, CALLBACK_BODY_LIMIT);
++      } catch {
++        /* 忽略回调请求体异常 */
++      }
++    }
++    const stateParams = url.searchParams.getAll("state");
++    const codeParams = url.searchParams.getAll("code");
++    if (url.searchParams.has("error")) {
++      this.account.cancelIfState(stateParams.length === 1 ? stateParams[0] : "", "登录授权未完成，请重新发起登录。");
++      sendHtmlPage(res, 400, false, "登录授权未完成，请回到 WhaleLife 重新发起登录。");
++      return;
++    }
++    if (
++      stateParams.length !== 1 || codeParams.length !== 1 ||
++      !stateParams[0] || !codeParams[0] ||
++      stateParams[0].length > 512 || codeParams[0].length > 4096
++    ) {
++      sendHtmlPage(res, 400, false, "登录回调参数不完整或无效，请回到 WhaleLife 重新发起登录。");
++      return;
++    }
++    const result = await this.account.exchangeAuthorization(codeParams[0], stateParams[0]);
++    if (result.ok) {
++      sendHtmlPage(res, 200, true, "DeepSeek 账号已登录，可以关闭此页面并回到 WhaleLife。");
++    } else {
++      sendHtmlPage(res, result.status, false, result.message);
++    }
++  }
++
++  private async handleModels(req: IncomingMessage, res: ServerResponse): Promise<void> {
++    if (req.method !== "GET") {
++      sendOpenAiError(res, 405, "仅支持 GET 请求。", "invalid_request_error", "method_not_allowed");
++      return;
++    }
++    const token = this.account.getToken();
++    if (!token) {
++      sendOpenAiError(res, 401, "尚未登录 DeepSeek 账号，请先在 WhaleLife 中登录。", "authentication_error", "not_signed_in");
++      return;
++    }
++    const result = await this.account.modelsForProxy();
++    if (!result.signedIn) {
++      sendOpenAiError(res, 401, "DeepSeek 登录已失效，请重新登录。", "authentication_error", "invalid_token");
++      return;
++    }
++    const data = result.models.map((model) => ({
++      id: model.id,
++      object: "model",
++      created: 0,
++      owned_by: "deepseek",
++      ...(model.name && model.name !== model.id ? { name: model.name } : {}),
++    }));
++    sendJson(res, 200, { object: "list", data });
++  }
++
++  private async handleChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
++    if (req.method !== "POST") {
++      sendOpenAiError(res, 405, "仅支持 POST 请求。", "invalid_request_error", "method_not_allowed");
++      return;
++    }
++    let raw: Buffer;
++    try {
++      raw = await readBody(req, MAX_BODY_BYTES);
++    } catch (error) {
++      if (error instanceof HttpError) {
++        sendOpenAiError(res, error.status, error.message, error.type, error.code);
++        return;
++      }
++      throw error;
++    }
++    let body: any;
++    try {
++      body = JSON.parse(raw.toString("utf8"));
++    } catch {
++      sendOpenAiError(res, 400, "请求体不是有效的 JSON。", "invalid_request_error", "invalid_json");
++      return;
++    }
++    if (!isRecord(body)) {
++      sendOpenAiError(res, 400, "请求体必须是 JSON 对象。", "invalid_request_error", "invalid_request");
++      return;
++    }
++    if (typeof body.model !== "string" || !body.model.trim()) {
++      sendOpenAiError(res, 400, "缺少 model。", "invalid_request_error", "missing_model");
++      return;
++    }
++    if (!Array.isArray(body.messages)) {
++      sendOpenAiError(res, 400, "缺少 messages 数组。", "invalid_request_error", "missing_messages");
++      return;
++    }
++    const model = this.account.resolveModelForProxy(body.model.trim());
++    const thinking: ThinkingSettings = resolveThinking(
++      { thinkingEnabled: this.options.thinkingEnabled, effort: this.options.effort },
++      body,
++    );
++    let payload: Record<string, any>;
++    try {
++      payload = convertChatRequest(body, thinking);
++      payload.model = model;
++    } catch (error) {
++      if (error instanceof ConversionError) {
++        sendOpenAiError(res, 400, error.message, "invalid_request_error", "invalid_request");
++        return;
++      }
++      throw error;
++    }
++    const token = this.account.getToken();
++    if (!token) {
++      sendOpenAiError(
++        res,
++        401,
++        "尚未登录 DeepSeek 账号，请先在 WhaleLife 中登录后再使用本地 DeepSeek 代理。",
++        "authentication_error",
++        "not_signed_in",
++      );
++      return;
++    }
++
++    const stream = body.stream === true;
++    const requestAbort = new AbortController();
++    const onClose = () => {
++      if (!res.writableFinished) requestAbort.abort();
++    };
++    res.on("close", onClose);
++    try {
++      let activePayload = payload;
++      let upstream: Response | null = null;
++      for (let attempt = 0; attempt < 2; attempt++) {
++        const headersAbort = new AbortController();
++        const headersTimer = setTimeout(() => headersAbort.abort(), UPSTREAM_HEADERS_TIMEOUT_MS);
++        headersTimer.unref?.();
++        const signal = AbortSignal.any([
++          requestAbort.signal,
++          this.account.lifetimeSignal(),
++          headersAbort.signal,
++        ]);
++        let response: Response;
++        try {
++          response = await fetch(`${this.options.apiOrigin}/anthropic/v1/messages`, {
++            method: "POST",
++            redirect: "error",
++            signal,
++            headers: {
++              "content-type": "application/json",
++              accept: "text/event-stream",
++              "anthropic-version": "2023-06-01",
++              "x-dsh-auth-token": token,
++              "x-deepseek-harness-user-id": this.account.harnessUserId(),
++              ...clientIdentityHeaders(),
++              "user-agent": USER_AGENT,
++            },
++            body: JSON.stringify(activePayload),
++          });
++        } catch {
++          if (requestAbort.signal.aborted || this.account.lifetimeSignal().aborted) return;
++          if (headersAbort.signal.aborted) {
++            sendOpenAiError(res, 504, "DeepSeek 上游响应超时，请稍后重试。", "api_error", "upstream_timeout");
++            return;
++          }
++          sendOpenAiError(res, 502, "无法连接 DeepSeek 推理服务，请检查网络后重试。", "api_error", "upstream_unreachable");
++          return;
++        } finally {
++          clearTimeout(headersTimer);
++        }
++
++        if (!response.ok) {
++          const text = await response.text().catch(() => "");
++          if (response.status === 401) {
++            await this.account.rejectToken(token, "登录已失效，请重新登录。");
++            sendOpenAiError(res, 401, "DeepSeek 登录已失效，请重新登录。", "authentication_error", "invalid_token");
++            return;
++          }
++          if (attempt === 0 && activePayload.thinking && (response.status === 400 || response.status === 422)) {
++            // 上游拒绝 thinking / output_config 时去掉两者重试一次。
++            this.logger.info?.("DeepSeek 上游拒绝了带 thinking 的请求，去掉 thinking/output_config 后重试一次。");
++            activePayload = withoutThinking(activePayload);
++            continue;
++          }
++          const mapped = mapUpstreamError(response.status, text);
++          sendOpenAiError(res, mapped.status, mapped.message, mapped.type, mapped.code);
++          return;
++        }
++        upstream = response;
++        break;
++      }
++      if (!upstream) {
++        sendOpenAiError(res, 502, "DeepSeek 上游请求失败。", "api_error", "upstream_error");
++        return;
++      }
++
++      const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`;
++      const created = Math.floor(Date.now() / 1000);
++
++      if (stream) {
++        res.writeHead(200, {
++          "Content-Type": "text/event-stream; charset=utf-8",
++          "Cache-Control": "no-cache, no-transform",
++          Connection: "keep-alive",
++          "X-Accel-Buffering": "no",
++          "X-Content-Type-Options": "nosniff",
++        });
++        res.flushHeaders?.();
++        await this.pipeStream(upstream, res, token, model, id, created, requestAbort);
++      } else {
++        const translator = new AnthropicTranslator({ id, model, created });
++        const collector = new CompletionCollector();
++        const parser = createAnthropicSseParser((event) => {
++          for (const chunk of translator.push(event)) collector.push(chunk);
++        });
++        try {
++          for await (const chunk of upstream.body as any) {
++            if (requestAbort.signal.aborted) break;
++            parser.push(chunk);
++            if (translator.lastError) break;
++          }
++          if (!translator.lastError && !requestAbort.signal.aborted) {
++            parser.end();
++          }
++        } catch {
++          if (requestAbort.signal.aborted) return;
++        }
++        if (requestAbort.signal.aborted) return;
++        if (translator.lastError) {
++          await this.handleStreamFailure(res, token, translator.lastError, false);
++          return;
++        }
++        if (!translator.done) {
++          sendOpenAiError(res, 502, "DeepSeek 上游连接意外中断。", "api_error", "upstream_interrupted");
++          return;
++        }
++        const completion = collector.toCompletion({ id, model, created });
++        sendJson(res, 200, completion);
++      }
++    } finally {
++      res.off("close", onClose);
++    }
++  }
++
++  private async handleStreamFailure(
++    res: ServerResponse,
++    token: string,
++    failure: { message: string; type: string; code: string | null },
++    sseHeadersSent: boolean,
++  ): Promise<void> {
++    const authFailure = failure.type === "authentication_error" || failure.type === "permission_error";
++    if (authFailure) {
++      await this.account.rejectToken(token, "登录已失效，请重新登录。");
++    }
++    const message = authFailure ? "DeepSeek 登录已失效，请重新登录。" : failure.message;
++    const type = authFailure ? "authentication_error" : failure.type;
++    const code = authFailure ? "invalid_token" : failure.code;
++    if (sseHeadersSent) {
++      await writeSseObject(res, openAiErrorBody(message, type, code));
++      try {
++        res.end();
++      } catch {
++        /* ignore */
++      }
++    } else {
++      sendOpenAiError(res, authFailure ? 401 : 502, message, type, code);
++    }
++  }
++
++  private async pipeStream(
++    upstream: Response,
++    res: ServerResponse,
++    token: string,
++    model: string,
++    id: string,
++    created: number,
++    requestAbort: AbortController,
++  ): Promise<void> {
++    const translator = new AnthropicTranslator({ id, model, created });
++    const queue: any[] = [];
++    let sawStop = false;
++    const parser = createAnthropicSseParser((event) => {
++      for (const chunk of translator.push(event)) queue.push(chunk);
++      if (event.type === "message_stop") sawStop = true;
++    });
++    const flush = async (): Promise<boolean> => {
++      while (queue.length > 0) {
++        const item = queue.shift();
++        if (!(await writeSseObject(res, item))) return false;
++      }
++      return true;
++    };
++    try {
++      for await (const chunk of upstream.body as any) {
++        if (requestAbort.signal.aborted) return;
++        parser.push(chunk);
++        if (!(await flush())) return;
++        if (translator.lastError) break;
++      }
++      if (requestAbort.signal.aborted) return;
++      if (!translator.lastError) parser.end();
++      if (!(await flush())) return;
++      if (translator.lastError) {
++        await this.handleStreamFailure(res, token, translator.lastError, true);
++        return;
++      }
++      if (!translator.done && !sawStop) {
++        await writeSseObject(res, openAiErrorBody("DeepSeek 上游连接意外中断。", "api_error", "upstream_interrupted"));
++        res.end();
++        return;
++      }
++      await writeSseRaw(res, "data: [DONE]\n\n");
++      res.end();
++    } catch {
++      if (requestAbort.signal.aborted || res.destroyed || res.writableEnded) return;
++      if (translator.lastError) {
++        await this.handleStreamFailure(res, token, translator.lastError, true);
++        return;
++      }
++      try {
++        await writeSseObject(res, openAiErrorBody("DeepSeek 上游连接中断。", "api_error", "upstream_interrupted"));
++        res.end();
++      } catch {
++        /* ignore */
++      }
++    }
++  }
++}
+diff --git a/core/deepseek-account/routes.ts b/core/deepseek-account/routes.ts
+new file mode 100644
+index 0000000..3368c85
+--- /dev/null
++++ b/core/deepseek-account/routes.ts
+@@ -0,0 +1,122 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 原生 DeepSeek 账号 Web 接口（/api/deepseek-account/…），不再经过插件路由。
++ *
++ * GET  /api/deepseek-account/status       账户状态快照（不返回 token）
++ * POST /api/deepseek-account/auth/start   发起 OAuth，返回 {authorizeUrl, expiresAt}
++ * POST /api/deepseek-account/auth/cancel  取消登录尝试，返回 {ok:true}
++ * POST /api/deepseek-account/refresh      强制刷新资料/余额/模型，返回 status
++ * POST /api/deepseek-account/logout       清本地登录并尽力通知平台，返回 {ok:true}
++ */
++import type { AccountService } from "./account.ts";
++
++export const DEEPSEEK_ACCOUNT_ROUTE_PREFIX = "/api/deepseek-account/";
++export const DEEPSEEK_ACCOUNT_BODY_LIMIT = 16 * 1024;
++
++const ACCESS_ROUTES = new Set(["status", "auth/start", "auth/cancel", "refresh", "logout"]);
++
++function messageOf(error: unknown, fallback: string): string {
++  return error instanceof Error && error.message ? error.message : fallback;
++}
++
++/**
++ * 处理原生账号接口；返回 false 表示路径不属于账号接口。
++ * send(status, value) 与 readBody() 由调用方提供，访问控制已由调用方完成。
++ */
++export async function handleDeepseekAccountRequest(
++  account: AccountService | undefined,
++  pathname: string,
++  method: string | undefined,
++  readBody: () => Promise<unknown>,
++  send: (status: number, value: unknown) => void,
++): Promise<boolean> {
++  if (!pathname.startsWith(DEEPSEEK_ACCOUNT_ROUTE_PREFIX)) return false;
++  const route = pathname.slice(DEEPSEEK_ACCOUNT_ROUTE_PREFIX.length);
++  if (!ACCESS_ROUTES.has(route)) return false;
++  if (!account) {
++    send(503, { error: "DeepSeek 账号服务尚未就绪，请稍后重试。" });
++    return true;
++  }
++  if (route === "status") {
++    if (method !== "GET") {
++      send(405, { error: "不支持的请求方法" });
++      return true;
++    }
++    try {
++      send(200, account.status());
++    } catch {
++      send(500, { error: "读取 DeepSeek 账号状态失败。" });
++    }
++    return true;
++  }
++  if (method !== "POST") {
++    send(405, { error: "不支持的请求方法" });
++    return true;
++  }
++
++  if (route === "auth/start") {
++    try {
++      await readBody();
++    } catch (error) {
++      send(400, { error: messageOf(error, "请求格式无效") });
++      return true;
++    }
++    try {
++      const result = await account.startAuth();
++      send(200, { authorizeUrl: result.authorizeUrl, expiresAt: result.expiresAt });
++    } catch (error) {
++      send(400, { error: messageOf(error, "发起登录失败，请稍后重试。") });
++    }
++    return true;
++  }
++
++  if (route === "auth/cancel") {
++    try {
++      await readBody();
++    } catch {
++      /* 取消接口不依赖请求体，格式错误也照常取消 */
++    }
++    try {
++      account.cancelAuth();
++      send(200, { ok: true });
++    } catch {
++      send(500, { error: "取消登录失败，请稍后重试。" });
++    }
++    return true;
++  }
++
++  if (route === "refresh") {
++    try {
++      await readBody();
++    } catch {
++      /* 刷新接口不依赖请求体 */
++    }
++    try {
++      try {
++        await account.refresh(true);
++      } catch {
++        /* 刷新失败时状态里的 error 字段会体现，接口仍返回 status 契约 */
++      }
++      send(200, account.status());
++    } catch {
++      send(500, { error: "刷新 DeepSeek 账号信息失败。" });
++    }
++    return true;
++  }
++
++  // logout
++  try {
++    await readBody();
++  } catch {
++    /* 退出接口不依赖请求体 */
++  }
++  try {
++    await account.logout();
++    send(200, { ok: true });
++  } catch {
++    send(500, { error: "退出登录时清理本地凭据失败，请稍后重试。" });
++  }
++  return true;
++}
+diff --git a/core/deepseek-account/store.ts b/core/deepseek-account/store.ts
+new file mode 100644
+index 0000000..2956a64
+--- /dev/null
++++ b/core/deepseek-account/store.ts
+@@ -0,0 +1,49 @@
++/*! Copyright (c) 2026 iinukami and contributors.
++ * SPDX-License-Identifier: AGPL-3.0-only
++ * Additional terms under AGPLv3 Section 7: see LICENSE-ADDITIONAL.
++ *
++ * 原生 DeepSeek 账号凭据存储：config/deepseek-account/account.json。
++ */
++import { mkdir, readFile } from "node:fs/promises";
++import { resolve, sep } from "node:path";
++import { atomic } from "../memory.ts";
++
++type Logger = { warn?: (message: string, extra?: unknown) => void };
++
++/** 账号持久化目录，只有账号模块读写，不经过插件 runtime。 */
++export class DeepseekAccountStore {
++  private readonly base: string;
++  private readonly logger: Logger;
++
++  constructor(root: string, logger: Logger = {}) {
++    this.base = resolve(root, "config", "deepseek-account");
++    this.logger = logger;
++  }
++
++  get directory(): string {
++    return this.base;
++  }
++
++  private path(file: string): string {
++    const target = resolve(this.base, file);
++    if (target !== this.base && !target.startsWith(this.base + sep))
++      throw Error("账号配置路径越界");
++    return target;
++  }
++
++  async read<T = Record<string, unknown>>(file = "account.json"): Promise<T> {
++    try {
++      return JSON.parse(await readFile(this.path(file), "utf8")) as T;
++    } catch (error: any) {
++      if (error?.code !== "ENOENT")
++        this.logger.warn?.("DeepSeek 账号配置损坏，使用默认值", { file, error });
++      return {} as T;
++    }
++  }
++
++  async save<T>(file: string, value: T): Promise<void> {
++    const target = this.path(file);
++    await mkdir(resolve(target, ".."), { recursive: true });
++    await atomic(target, JSON.stringify(value, null, 2));
++  }
++}
+diff --git a/core/deepseek-account/translate.ts b/core/deepseek-account/translate.ts
+new file mode 100644
+index 0000000..1a159d7
+--- /dev/null
++++ b/core/deepseek-account/translate.ts
+@@ -0,0 +1,694 @@
++/*! OpenAI Chat Completions ↔ Anthropic Messages（DeepSeek 账号 /anthropic 接口）转换。
++ *
++ * 设计参考 WhaleLife core/claude-native.ts（AGPL-3.0-only，iinukami and contributors）中的
++ * claudeMessagesRequest / ClaudeStream 行为，并按本插件的本地代理需要重写与扩展：
++ *  - 只消费 OpenAI 字段：assistant 历史的 reasoning_content（或 reasoning 别名）/ content /
++ *    tool_calls 分别映射为 thinking / text / tool_use（WhaleLife 对 openai-compatible 连接会剥离
++ *    claude_content_blocks，因此不依赖该私有字段）；
++ *  - thinking 块允许省略 signature（DeepSeek Messages 历史重放允许无签名）；
++ *  - 流式 tool_calls 以 OpenAI 增量 delta 形式实时输出（不等 message_stop 一次性补发）；
++ *  - usage 在 message_start / message_delta 分别累积，message_stop 输出最终 OpenAI usage 块；
++ *  - 递归删除 cache_control；按官方 DSH 0.2.2 默认附带 thinking/output_config。
++ * 本文件不依赖 WhaleLife 内部模块，可在独立插件进程中直接运行。
++ */
++
++export type ThinkingSettings = { enabled: boolean; effort: "low" | "high" | "max" };
++export type OpenAIChunk = Record<string, any>;
++
++const DEFAULT_MAX_TOKENS = 16384;
++
++const isRecord = (value: unknown): value is Record<string, any> =>
++  value !== null && typeof value === "object" && !Array.isArray(value);
++
++export class ConversionError extends Error {
++  constructor(message: string) {
++    super(message);
++    this.name = "ConversionError";
++  }
++}
++
++/** 递归删除指定字段（用于移除 cache_control；修改传入对象并返回它）。 */
++export function stripKeyDeep(value: any, key: string): any {
++  if (Array.isArray(value)) {
++    for (const item of value) stripKeyDeep(item, key);
++    return value;
++  }
++  if (!isRecord(value)) return value;
++  delete value[key];
++  for (const child of Object.values(value)) stripKeyDeep(child, key);
++  return value;
++}
++
++/** 解析请求级 reasoning_effort 与环境默认值，得到实际发送给上游的 thinking 设置。 */
++export function resolveThinking(
++  base: { thinkingEnabled: boolean; effort: "off" | "low" | "high" | "max" },
++  body: any,
++): ThinkingSettings {
++  let enabled = base.thinkingEnabled && base.effort !== "off";
++  let effort: "low" | "high" | "max" = base.effort === "off" ? "high" : base.effort;
++  const requested = typeof body?.reasoning_effort === "string" ? body.reasoning_effort.trim().toLowerCase() : "";
++  if (requested === "none" || requested === "off" || requested === "disabled") {
++    enabled = false;
++  } else if (requested === "low") {
++    enabled = true;
++    effort = "low";
++  } else if (requested === "medium" || requested === "high") {
++    enabled = true;
++    effort = "high";
++  } else if (requested === "max") {
++    enabled = true;
++    effort = "max";
++  }
++  return { enabled, effort };
++}
++
++const sanitizeId = (id: unknown): string =>
++  String(id ?? "").replace(/[^a-zA-Z0-9_-]/g, "_") || "toolu_missing";
++
++function parseToolInput(raw: unknown): Record<string, unknown> {
++  if (isRecord(raw)) return structuredClone(raw);
++  if (typeof raw !== "string" || !raw.trim()) return {};
++  try {
++    const parsed = JSON.parse(raw);
++    return isRecord(parsed) ? parsed : {};
++  } catch {
++    return {};
++  }
++}
++
++function imageBlock(url: string): Record<string, any> | null {
++  const dataMatch = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(url);
++  if (dataMatch) {
++    if (!/^image\/[a-z0-9.+-]+$/i.test(dataMatch[1])) return null;
++    return { type: "image", source: { type: "base64", media_type: dataMatch[1], data: dataMatch[2] } };
++  }
++  if (/^https?:\/\//i.test(url)) return { type: "image", source: { type: "url", url } };
++  return null;
++}
++
++function systemText(content: unknown, where: string): string {
++  if (content === null || content === undefined) return "";
++  if (typeof content === "string") return content;
++  if (!Array.isArray(content)) throw new ConversionError(`${where} 的 content 格式无效。`);
++  const texts: string[] = [];
++  for (const part of content) {
++    if (isRecord(part) && part.type === "text" && typeof part.text === "string") texts.push(part.text);
++    else throw new ConversionError(`${where} 的 content 仅支持文本。`);
++  }
++  return texts.join("\n");
++}
++
++function userContentBlocks(content: unknown, where: string): any[] {
++  if (content === null || content === undefined) return [];
++  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
++  if (!Array.isArray(content)) throw new ConversionError(`${where} 的 content 格式无效。`);
++  const blocks: any[] = [];
++  for (const part of content) {
++    if (!isRecord(part)) throw new ConversionError(`${where} 的 content 项格式无效。`);
++    if (part.type === "text" && typeof part.text === "string") {
++      if (part.text.trim()) blocks.push({ type: "text", text: part.text });
++    } else if (part.type === "image_url") {
++      const url = part.image_url?.url;
++      if (typeof url !== "string") throw new ConversionError(`${where} 的图片格式无效。`);
++      const image = imageBlock(url);
++      if (!image) throw new ConversionError(`${where} 包含不受支持的图片地址。`);
++      blocks.push(image);
++    } else {
++      throw new ConversionError(`${where} 包含不支持的 content 类型。`);
++    }
++  }
++  return blocks;
++}
++
++function assistantContentBlocks(msg: any, where: string, includeThinking: boolean): any[] {
++  const blocks: any[] = [];
++  const reasoning = typeof msg.reasoning_content === "string"
++    ? msg.reasoning_content
++    : typeof msg.reasoning === "string" ? msg.reasoning : undefined;
++  if (includeThinking && reasoning && reasoning.length > 0) {
++    blocks.push({ type: "thinking", thinking: reasoning });
++  }
++  const content = msg.content;
++  if (typeof content === "string") {
++    if (content.trim()) blocks.push({ type: "text", text: content });
++  } else if (Array.isArray(content)) {
++    for (const part of content) {
++      if (!isRecord(part)) throw new ConversionError(`${where} 的 content 格式无效。`);
++      if (part.type === "text" && typeof part.text === "string") {
++        if (part.text.trim()) blocks.push({ type: "text", text: part.text });
++      } else if (part.type === "thinking" && typeof part.thinking === "string") {
++        if (includeThinking && part.thinking.length > 0) {
++          const item: any = { type: "thinking", thinking: part.thinking };
++          if (typeof part.signature === "string" && part.signature.length) item.signature = part.signature;
++          blocks.push(item);
++        }
++      } else {
++        throw new ConversionError(`${where} 包含不支持的 content 类型。`);
++      }
++    }
++  } else if (content !== null && content !== undefined) {
++    throw new ConversionError(`${where} 的 content 格式无效。`);
++  }
++  if (Array.isArray(msg.tool_calls)) {
++    for (let i = 0; i < msg.tool_calls.length; i++) {
++      const call = msg.tool_calls[i];
++      if (!isRecord(call) || !isRecord(call.function) || typeof call.function.name !== "string" || !call.function.name) {
++        throw new ConversionError(`${where} 的 tool_calls 第 ${i + 1} 项缺少函数名。`);
++      }
++      blocks.push({
++        type: "tool_use",
++        id: sanitizeId(call.id),
++        name: call.function.name,
++        input: parseToolInput(call.function.arguments),
++      });
++    }
++  }
++  return blocks;
++}
++
++function toolResultBlock(msg: any, where: string): Record<string, any> {
++  const id = typeof msg.tool_call_id === "string" && msg.tool_call_id ? msg.tool_call_id : null;
++  if (!id) throw new ConversionError(`${where} 缺少 tool_call_id。`);
++  const block: Record<string, any> = { type: "tool_result", tool_use_id: sanitizeId(id) };
++  const content = msg.content;
++  if (typeof content === "string") {
++    if (content.length > 0) block.content = content;
++  } else if (Array.isArray(content)) {
++    const blocks = userContentBlocks(content, where);
++    if (blocks.length > 0) block.content = blocks;
++  } else if (content !== null && content !== undefined) {
++    throw new ConversionError(`${where} 的 content 格式无效。`);
++  }
++  return block;
++}
++
++function mapTools(raw: unknown): any[] | undefined {
++  if (raw === undefined || raw === null) return undefined;
++  if (!Array.isArray(raw)) throw new ConversionError("tools 必须是数组。");
++  const tools: any[] = [];
++  for (let i = 0; i < raw.length; i++) {
++    const tool = raw[i];
++    if (!isRecord(tool) || tool.type !== "function" || !isRecord(tool.function) ||
++        typeof tool.function.name !== "string" || !tool.function.name) {
++      throw new ConversionError(`tools 第 ${i + 1} 项不是有效的 function 工具。`);
++    }
++    const fn = tool.function;
++    tools.push({
++      name: fn.name,
++      ...(typeof fn.description === "string" && fn.description.length ? { description: fn.description } : {}),
++      input_schema: isRecord(fn.parameters) ? structuredClone(fn.parameters) : { type: "object", properties: {} },
++    });
++  }
++  return tools.length > 0 ? tools : undefined;
++}
++
++function mapToolChoice(raw: unknown, hasTools: boolean, disableParallel: boolean): any | undefined {
++  if (!hasTools || raw === undefined || raw === null) {
++    if (hasTools && disableParallel) return { type: "auto", disable_parallel_tool_use: true };
++    return undefined;
++  }
++  let choice: any;
++  if (raw === "auto") choice = { type: "auto" };
++  else if (raw === "none") choice = { type: "none" };
++  else if (raw === "required" || raw === "any") choice = { type: "any" };
++  else if (isRecord(raw) && raw.type === "function" && isRecord(raw.function) && typeof raw.function.name === "string" && raw.function.name) {
++    choice = { type: "tool", name: raw.function.name };
++  } else return undefined;
++  if (disableParallel && choice.type !== "none") choice.disable_parallel_tool_use = true;
++  return choice;
++}
++
++function mapStop(raw: unknown): string[] | undefined {
++  if (typeof raw === "string") return raw.length > 0 ? [raw] : undefined;
++  if (Array.isArray(raw)) {
++    const list = raw.filter((item): item is string => typeof item === "string" && item.length > 0);
++    return list.length > 0 ? list : undefined;
++  }
++  return undefined;
++}
++
++const clamp01 = (value: number): number => Math.max(0, Math.min(1, value));
++
++/**
++ * 将 OpenAI Chat Completions 请求体转换为 DeepSeek /anthropic/v1/messages 请求体。
++ * 返回的 payload 不包含 cache_control，stream 固定为 true。
++ */
++export function convertChatRequest(body: any, thinking: ThinkingSettings): Record<string, any> {
++  if (!isRecord(body)) throw new ConversionError("请求体必须是 JSON 对象。");
++  const model = typeof body.model === "string" ? body.model.trim() : "";
++  if (!model) throw new ConversionError("缺少 model。");
++  if (!Array.isArray(body.messages)) throw new ConversionError("缺少 messages 数组。");
++
++  const rawMessages: any[] = body.messages;
++  const systemParts: string[] = [];
++  const outMessages: Array<{ role: "user" | "assistant"; content: any[] }> = [];
++
++  const pushBlocks = (role: "user" | "assistant", blocks: any[]) => {
++    if (blocks.length === 0) return;
++    const prev = outMessages.at(-1);
++    if (prev && prev.role === role) prev.content.push(...blocks);
++    else outMessages.push({ role, content: [...blocks] });
++    if (role === "user") {
++      const last = outMessages.at(-1)!;
++      const results = last.content.filter((block) => block.type === "tool_result");
++      if (results.length > 0) {
++        last.content = [...results, ...last.content.filter((block) => block.type !== "tool_result")];
++      }
++    }
++  };
++
++  for (let i = 0; i < rawMessages.length; i++) {
++    const msg = rawMessages[i];
++    const where = `messages[${i}]`;
++    if (!isRecord(msg)) throw new ConversionError(`${where} 不是对象。`);
++    const role = msg.role;
++    if (role === "system" || role === "developer") {
++      const text = systemText(msg.content, where);
++      if (text.trim()) systemParts.push(text);
++      continue;
++    }
++    if (role === "user") {
++      pushBlocks("user", userContentBlocks(msg.content, where));
++      continue;
++    }
++    if (role === "assistant") {
++      pushBlocks("assistant", assistantContentBlocks(msg, where, thinking.enabled));
++      continue;
++    }
++    if (role === "tool") {
++      pushBlocks("user", [toolResultBlock(msg, where)]);
++      continue;
++    }
++    throw new ConversionError(`${where} 的 role 不受支持。`);
++  }
++
++  if (outMessages.length === 0) throw new ConversionError("messages 中没有可发送的内容。");
++  if (outMessages[0].role === "assistant") {
++    outMessages.unshift({ role: "user", content: [{ type: "text", text: "（以下为此前的对话）" }] });
++  }
++
++  const maxRaw = body.max_tokens ?? body.max_completion_tokens;
++  const maxTokens = typeof maxRaw === "number" && Number.isSafeInteger(maxRaw) && maxRaw > 0 ? maxRaw : DEFAULT_MAX_TOKENS;
++
++  const payload: Record<string, any> = {
++    model,
++    max_tokens: maxTokens,
++    stream: true,
++    messages: outMessages,
++  };
++  if (systemParts.length > 0) payload.system = systemParts.join("\n\n");
++
++  const tools = mapTools(body.tools);
++  if (tools) payload.tools = tools;
++  const toolChoice = mapToolChoice(body.tool_choice, Boolean(tools), body.parallel_tool_calls === false);
++  if (toolChoice) payload.tool_choice = toolChoice;
++
++  if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
++    payload.temperature = clamp01(body.temperature);
++  }
++  if (typeof body.top_p === "number" && Number.isFinite(body.top_p)) {
++    payload.top_p = clamp01(body.top_p);
++  }
++  const stop = mapStop(body.stop);
++  if (stop) payload.stop_sequences = stop;
++
++  if (thinking.enabled) {
++    payload.thinking = { type: "enabled" };
++    payload.output_config = { effort: thinking.effort };
++  } else {
++    payload.thinking = { type: "disabled" };
++  }
++
++  stripKeyDeep(payload, "cache_control");
++  return payload;
++}
++
++/** 去掉 thinking / output_config 后的回退请求体（上游不支持时重试一次）。 */
++export function withoutThinking(payload: Record<string, any>): Record<string, any> {
++  const copy = { ...payload };
++  delete copy.thinking;
++  delete copy.output_config;
++  return copy;
++}
++
++export function mapStopReason(reason: unknown): string {
++  if (reason === "end_turn" || reason === "stop_sequence" || reason === "pause_turn") return "stop";
++  if (reason === "max_tokens" || reason === "model_context_window_exceeded") return "length";
++  if (reason === "tool_use") return "tool_calls";
++  if (reason === "refusal") return "content_filter";
++  return "stop";
++}
++
++type StreamBlock =
++  | { kind: "text"; index: number; text: string; stopped: boolean }
++  | { kind: "thinking"; index: number; thinking: string; signature: string; stopped: boolean }
++  | { kind: "redacted_thinking"; index: number; data: string; stopped: boolean }
++  | {
++      kind: "tool_use";
++      index: number;
++      toolIndex: number;
++      id: string;
++      name: string;
++      initialInput: Record<string, unknown>;
++      sawDelta: boolean;
++      stopped: boolean;
++    }
++  | { kind: "other"; index: number; stopped: boolean };
++
++export type StreamError = { message: string; type: string; code: string | null };
++
++function errorOf(event: any): StreamError {
++  const raw = isRecord(event?.error) ? event.error : {};
++  const message = typeof raw.message === "string" && raw.message.trim()
++    ? raw.message.trim().slice(0, 2000)
++    : "DeepSeek 上游返回了流式错误。";
++  const type = typeof raw.type === "string" && raw.type ? raw.type : "api_error";
++  let code: string | null = null;
++  if (typeof raw.code === "string") code = raw.code.slice(0, 80);
++  else if (typeof raw.code === "number") code = String(raw.code);
++  return { message, type, code };
++}
++
++/**
++ * Anthropic Messages SSE 事件 → OpenAI chat.completion.chunk。
++ * push() 返回需要发送给客户端的 chunk；遇到 error 事件后 lastError 非空且 done 为 true。
++ */
++export class AnthropicTranslator {
++  readonly id: string;
++  readonly model: string;
++  readonly created: number;
++  done = false;
++  lastError: StreamError | null = null;
++  private started = false;
++  private nextTool = 0;
++  private blocks = new Map<number, StreamBlock>();
++  private usage: Record<string, number> = {};
++  private usageSeen = false;
++  private stopReason: string | null = null;
++  private finishEmitted = false;
++
++  constructor(options: { model: string; id?: string; created?: number }) {
++    this.model = options.model;
++    this.id = options.id ?? `chatcmpl-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
++    this.created = options.created ?? Math.floor(Date.now() / 1000);
++  }
++
++  private chunk(delta: Record<string, any>, finishReason: string | null = null): OpenAIChunk {
++    return {
++      id: this.id,
++      object: "chat.completion.chunk",
++      created: this.created,
++      model: this.model,
++      choices: [{ index: 0, delta, finish_reason: finishReason }],
++    };
++  }
++
++  private recordUsage(raw: unknown): void {
++    if (!isRecord(raw)) return;
++    for (const [key, value] of Object.entries(raw)) {
++      if (typeof value === "number" && Number.isFinite(value)) {
++        this.usage[key] = value;
++        this.usageSeen = true;
++      }
++    }
++  }
++
++  /** 将累积的 Anthropic usage（message_start + message_delta）映射为 OpenAI usage。 */
++  usageObject(): Record<string, any> | undefined {
++    if (!this.usageSeen) return undefined;
++    const u = this.usage;
++    const hasInput = Object.hasOwn(u, "input_tokens");
++    const hasWrite = Object.hasOwn(u, "cache_creation_input_tokens");
++    const hasRead = Object.hasOwn(u, "cache_read_input_tokens");
++    const hasOut = Object.hasOwn(u, "output_tokens");
++    const input = hasInput ? u.input_tokens : 0;
++    const write = hasWrite ? u.cache_creation_input_tokens : 0;
++    const read = hasRead ? u.cache_read_input_tokens : 0;
++    const output = hasOut ? u.output_tokens : 0;
++    const out: Record<string, any> = {};
++    if (hasInput || hasWrite || hasRead) out.prompt_tokens = input + write + read;
++    if (hasOut) out.completion_tokens = output;
++    if ((hasInput || hasWrite || hasRead) && hasOut) out.total_tokens = input + write + read + output;
++    if (hasRead) {
++      out.prompt_tokens_details = { cached_tokens: read };
++      out.prompt_cache_hit_tokens = read;
++      if (hasInput || hasWrite) out.prompt_cache_miss_tokens = input + write;
++    }
++    if (hasWrite) out.cache_creation_input_tokens = write;
++    return out;
++  }
++
++  private emitToolArguments(block: Extract<StreamBlock, { kind: "tool_use" }>): OpenAIChunk[] {
++    block.sawDelta = true;
++    const args = JSON.stringify(block.initialInput ?? {});
++    return [this.chunk({ tool_calls: [{ index: block.toolIndex, function: { arguments: args } }] })];
++  }
++
++  push(event: any): OpenAIChunk[] {
++    if (this.lastError || this.done || !isRecord(event) || typeof event.type !== "string") return [];
++    switch (event.type) {
++      case "message_start": {
++        this.recordUsage(event.message?.usage);
++        if (this.started) return [];
++        this.started = true;
++        return [this.chunk({ role: "assistant", content: "" }, null)];
++      }
++      case "content_block_start": {
++        if (!Number.isSafeInteger(event.index)) return [];
++        const index = event.index as number;
++        const block = event.content_block;
++        if (block?.type === "text") {
++          const initial = typeof block.text === "string" ? block.text : "";
++          this.blocks.set(index, { kind: "text", index, text: initial, stopped: false });
++          return initial.length > 0 ? [this.chunk({ content: initial })] : [];
++        }
++        if (block?.type === "thinking") {
++          const initial = typeof block.thinking === "string" ? block.thinking : "";
++          const signature = typeof block.signature === "string" ? block.signature : "";
++          this.blocks.set(index, { kind: "thinking", index, thinking: initial, signature, stopped: false });
++          return initial.length > 0 ? [this.chunk({ reasoning_content: initial })] : [];
++        }
++        if (block?.type === "redacted_thinking") {
++          const data = typeof block.data === "string" ? block.data : "";
++          this.blocks.set(index, { kind: "redacted_thinking", index, data, stopped: false });
++          return [];
++        }
++        if (block?.type === "tool_use") {
++          const toolIndex = this.nextTool++;
++          const id = typeof block.id === "string" && block.id ? block.id : `toolu_${toolIndex}`;
++          const name = typeof block.name === "string" ? block.name : "";
++          this.blocks.set(index, {
++            kind: "tool_use",
++            index,
++            toolIndex,
++            id,
++            name,
++            initialInput: isRecord(block.input) ? structuredClone(block.input) : {},
++            sawDelta: false,
++            stopped: false,
++          });
++          return [this.chunk({
++            tool_calls: [{ index: toolIndex, id, type: "function", function: { name, arguments: "" } }],
++          })];
++        }
++        this.blocks.set(index, { kind: "other", index, stopped: false });
++        return [];
++      }
++      case "content_block_delta": {
++        const delta = event.delta;
++        const entry = this.blocks.get(event.index);
++        if (delta?.type === "text_delta" && typeof delta.text === "string") {
++          if (entry && entry.kind === "text") entry.text += delta.text;
++          return delta.text.length > 0 ? [this.chunk({ content: delta.text })] : [];
++        }
++        if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
++          if (entry && entry.kind === "thinking") entry.thinking += delta.thinking;
++          return delta.thinking.length > 0 ? [this.chunk({ reasoning_content: delta.thinking })] : [];
++        }
++        if (delta?.type === "signature_delta" && typeof delta.signature === "string") {
++          if (entry && entry.kind === "thinking") entry.signature += delta.signature;
++          return [];
++        }
++        if (delta?.type === "input_json_delta" && typeof delta.partial_json === "string") {
++          if (entry && entry.kind === "tool_use") {
++            entry.sawDelta = true;
++            return delta.partial_json.length > 0
++              ? [this.chunk({ tool_calls: [{ index: entry.toolIndex, function: { arguments: delta.partial_json } }] })]
++              : [];
++          }
++          return [];
++        }
++        return [];
++      }
++      case "content_block_stop": {
++        const entry = this.blocks.get(event.index);
++        if (!entry || entry.stopped) return [];
++        entry.stopped = true;
++        if (entry.kind === "tool_use" && !entry.sawDelta) return this.emitToolArguments(entry);
++        return [];
++      }
++      case "message_delta": {
++        this.recordUsage(event.usage);
++        const reason = event.delta?.stop_reason;
++        if (typeof reason === "string" && reason.length > 0) {
++          this.stopReason = reason;
++          if (!this.finishEmitted) {
++            this.finishEmitted = true;
++            return [this.chunk({}, mapStopReason(reason))];
++          }
++        }
++        return [];
++      }
++      case "message_stop": {
++        if (this.done) return [];
++        this.done = true;
++        this.recordUsage(event.usage);
++        const out: OpenAIChunk[] = [];
++        const ordered = [...this.blocks.values()].sort((a, b) => a.index - b.index);
++        for (const entry of ordered) {
++          if (entry.kind === "tool_use" && !entry.stopped) {
++            entry.stopped = true;
++            if (!entry.sawDelta) out.push(...this.emitToolArguments(entry));
++          }
++        }
++        if (!this.finishEmitted) {
++          this.finishEmitted = true;
++          out.push(this.chunk({}, mapStopReason(this.stopReason ?? "end_turn")));
++        }
++        const usage = this.usageObject();
++        if (usage) {
++          out.push({ id: this.id, object: "chat.completion.chunk", created: this.created, model: this.model, choices: [], usage });
++        }
++        return out;
++      }
++      case "error": {
++        this.lastError = errorOf(event);
++        this.done = true;
++        return [];
++      }
++      default:
++        return [];
++    }
++  }
++}
++
++/** 将 OpenAI chunk 序列聚合为非流式 chat.completion 响应（stream:false 时使用）。 */
++export class CompletionCollector {
++  text = "";
++  reasoning = "";
++  finishReason: string | null = null;
++  usage: Record<string, any> | undefined;
++  error: StreamError | null = null;
++  private calls = new Map<number, { id: string; name: string; arguments: string }>();
++
++  push(chunk: OpenAIChunk): void {
++    if (isRecord(chunk.error)) {
++      this.error = {
++        message: typeof chunk.error.message === "string" ? chunk.error.message : "DeepSeek 上游返回了错误。",
++        type: typeof chunk.error.type === "string" ? chunk.error.type : "api_error",
++        code: typeof chunk.error.code === "string" ? chunk.error.code : null,
++      };
++      return;
++    }
++    if (isRecord(chunk.usage)) this.usage = chunk.usage;
++    const choice = chunk.choices?.[0];
++    if (!choice) return;
++    if (typeof choice.finish_reason === "string") this.finishReason = choice.finish_reason;
++    const delta = isRecord(choice.delta) ? choice.delta : {};
++    if (typeof delta.content === "string") this.text += delta.content;
++    if (typeof delta.reasoning_content === "string") this.reasoning += delta.reasoning_content;
++    if (Array.isArray(delta.tool_calls)) {
++      for (const call of delta.tool_calls) {
++        if (!isRecord(call)) continue;
++        const index = typeof call.index === "number" ? call.index : 0;
++        let item = this.calls.get(index);
++        if (!item) {
++          item = { id: "", name: "", arguments: "" };
++          this.calls.set(index, item);
++        }
++        if (typeof call.id === "string" && call.id) item.id = call.id;
++        if (typeof call.function?.name === "string") item.name += call.function.name;
++        if (typeof call.function?.arguments === "string") item.arguments += call.function.arguments;
++      }
++    }
++  }
++
++  toCompletion(options: { id: string; model: string; created: number }): Record<string, any> {
++    const toolCalls = [...this.calls.entries()]
++      .sort((a, b) => a[0] - b[0])
++      .map(([, call]) => ({
++        id: call.id,
++        type: "function",
++        function: { name: call.name, arguments: call.arguments },
++      }));
++    const message: Record<string, any> = {
++      role: "assistant",
++      content: this.text.length > 0 ? this.text : (toolCalls.length > 0 ? null : ""),
++    };
++    if (this.reasoning.length > 0) message.reasoning_content = this.reasoning;
++    if (toolCalls.length > 0) message.tool_calls = toolCalls;
++    return {
++      id: options.id,
++      object: "chat.completion",
++      created: options.created,
++      model: options.model,
++      choices: [{ index: 0, message, finish_reason: this.finishReason ?? "stop" }],
++      ...(this.usage ? { usage: this.usage } : {}),
++    };
++  }
++}
++
++/** 增量 Anthropic SSE 解析器（处理跨 chunk 半行、CRLF、多行 data 与注释行）。 */
++export function createAnthropicSseParser(onEvent: (event: any) => void): { push(chunk: Uint8Array | string): void; end(): void } {
++  const decoder = new TextDecoder();
++  let buffer = "";
++  let dataLines: string[] = [];
++
++  const dispatch = () => {
++    if (dataLines.length === 0) return;
++    const data = dataLines.join("\n").trim();
++    dataLines = [];
++    if (!data || data === "[DONE]") return;
++    let event: any;
++    try {
++      event = JSON.parse(data);
++    } catch {
++      return;
++    }
++    if (isRecord(event)) onEvent(event);
++  };
++
++  const consumeLine = (raw: string) => {
++    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
++    if (line === "") {
++      dispatch();
++      return;
++    }
++    if (line.startsWith(":")) return;
++    if (line.startsWith("data:")) {
++      let value = line.slice(5);
++      if (value.startsWith(" ")) value = value.slice(1);
++      dataLines.push(value);
++    }
++  };
++
++  return {
++    push(chunk) {
++      buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
++      let pos = buffer.indexOf("\n");
++      while (pos >= 0) {
++        consumeLine(buffer.slice(0, pos));
++        buffer = buffer.slice(pos + 1);
++        pos = buffer.indexOf("\n");
++      }
++    },
++    end() {
++      buffer += decoder.decode();
++      if (buffer.length > 0) {
++        consumeLine(buffer);
++        buffer = "";
++      }
++      dispatch();
++    },
++  };
++}

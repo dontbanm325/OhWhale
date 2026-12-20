@@ -1,0 +1,5 @@
+id: vision-lite
+name: 轻量视觉
+version: 0.1.0
+description: 为当前主模型提供静态图片（PNG/JPEG/WebP）的内存暂存与查看；不支持视频抽帧、音频或 GIF，不联网、不落盘。
+apiVersion: "1.0.0"

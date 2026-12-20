@@ -1,0 +1,10 @@
+{
+  "name": "whalechat-plugin-deep-thinking",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "深度思考：仅 DeepSeek 账号 V4.1F 可用的开关插件，本身不覆盖请求、不写回模型配置。",
+  "engines": {
+    "node": ">=24"
+  }
+}

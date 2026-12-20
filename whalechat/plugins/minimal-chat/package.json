@@ -1,0 +1,10 @@
+{
+  "name": "whalechat-plugin-minimal-chat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "极简对话：开启后对话回复结论先行，删去客套与重复，保留必要信息。",
+  "engines": {
+    "node": ">=24"
+  }
+}

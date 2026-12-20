@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WhaleLife 记忆",
+    "description": "DSH 记忆插件：维护共享事实，生成 WhaleLife 原生 .whalemem 记忆文件，并把合并后的备份一键导入 WhaleLife 记忆管理（保留原记忆与人格，再调用记忆管理器恢复）。在侧边栏打开“WhaleLife 记忆”页面，填写 WhaleLife 根目录后使用“生成记忆文件”“一键导入 WhaleLife”；也可以用 /wlmem 命令和 wl_memory 工具。导入需要目标 WhaleLife 已初始化；控制台未运行时备份会先安装到 backups/memory，可从页面链接到 WhaleLife 的“记忆管理 → 备份与恢复”手动完成。插件不调用额外模型；对话导出只包含用户与助手文本，默认跳过子代理会话，不包含工具调用或思考内容。"
+  }
+}
