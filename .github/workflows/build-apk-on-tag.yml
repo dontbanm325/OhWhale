@@ -96,7 +96,8 @@ jobs:
         run: |
           mkdir -p dist-artifact
           APK="$(ls whalechat/dist/*.apk | head -n 1)"
-          OUT="dist-artifact/哦鲸鲸-${GITHUB_REF_NAME}.apk"
+          # GitHub 会清掉非 ASCII 字符（"哦鲸鲸-" 会变成 "-"），资产名用 ASCII
+          OUT="dist-artifact/OhWhale-${GITHUB_REF_NAME}.apk"
           cp "$APK" "$OUT"
           (cd dist-artifact && sha256sum *.apk > SHA256SUMS.txt)
           echo "apk=$OUT" >> "$GITHUB_OUTPUT"
