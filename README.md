@@ -1,4 +1,4 @@
-# 哦鲸鲸（Oh Whale）v11.58.0
+# 哦鲸鲸（Oh Whale）
 
 哦鲸鲸（Oh Whale） 是一个面向 Android 手机的本地一体化养鱼软件：APK 内置 PRoot Ubuntu 24.04、Node.js 24 和 WhaleLife 控制台，首次启动自动解压并运行本地服务，不需要另装 Termux 或连接电脑。应用通过 WebView 呈现并注入「虎鲸 Orca」界面，支持 DeepSeek 账号、模型配置、人格、会话、记忆库、插件、云端/手机 TTS、静态图片视觉、QQ 官方机器人等能力；模型配置、聊天记录、记忆和插件数据都保存在手机本地。仅支持手机竖屏与 arm64-v8a。
 
