@@ -71,8 +71,13 @@ if [ ! -f "$KEYSTORE_FILE" ]; then
     -keypass "$KEY_PASSWORD" \
     -dname "CN=WhaleChat, OU=Local, O=WhaleLife, C=CN" >/dev/null 2>&1
 fi
+# build-tools 29.0.3 的 apksigner 没有 --v4-signing-enabled（30+ 才有），按支持情况决定是否加
+V4_FLAG=""
+if "$APKSIGNER" sign --help 2>&1 | grep -q -- "--v4-signing-enabled"; then
+  V4_FLAG="--v4-signing-enabled false"
+fi
 "$APKSIGNER" sign \
-  --v4-signing-enabled false \
+  $V4_FLAG \
   --ks "$KEYSTORE_FILE" \
   --ks-key-alias "$KEY_ALIAS" \
   --ks-pass "pass:$KEYSTORE_PASSWORD" \
